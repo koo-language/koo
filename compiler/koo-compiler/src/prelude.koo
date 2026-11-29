@@ -2366,13 +2366,15 @@ fn h__loop(app: Http__App) {
         request := Http__Request { _id: id, method: __http_method(id), path: __http_path(id) }
         // A panic in a handler is a bug in it. It ends the request, which is answered
         // with 500, and not the worker, which has other requests to answer.
-        if __guard() {
-            h__answer(app.handlers[route], request)
-            __guard_done()
-        } else {
+        // A handler that is cancelled has dropped what it held on its way here, and is
+        // answered 503 (docs/proposals/concurrency.md, 4.7).
+        outcome := __guarded(() -> h__answer(app.handlers[route], request))
+        if outcome == 1 {
             __actor_recover()
             __http_respond(id, 500, "text/plain; charset=utf-8", "", "Internal Server Error\n")
             __http_panicked()
+        } else if outcome == 2 {
+            __http_cancelled(id)
         }
     }
 }

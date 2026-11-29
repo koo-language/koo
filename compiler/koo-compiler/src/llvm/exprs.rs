@@ -102,12 +102,36 @@ pub(super) fn may_write(expr: &Expr) -> bool {
 
 /// Whether evaluating the expression may leave the function or a loop part-way.
 fn may_exit(expr: &Expr) -> bool {
+    let unwinds = super::unwinds();
     any(expr, &mut |e| {
         matches!(
             e.kind,
             ExprKind::Try(_) | ExprKind::Return(_) | ExprKind::Fail(_) | ExprKind::Break | ExprKind::Continue
-        )
+        ) || (unwinds && may_unwind_here(e))
     })
+}
+
+/// Whether evaluating the expression itself, not its parts, may unwind: a call, glue
+/// that may call the program, or something that waits.
+fn may_unwind_here(e: &Expr) -> bool {
+    let plain = |ty: &Ty| {
+        matches!(
+            ty,
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Byte | Ty::Str | Ty::Unit | Ty::Never
+        )
+    };
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::CallValue { .. } => true,
+        ExprKind::Intrinsic { name, .. } => crate::intrinsics::waits(name),
+        ExprKind::Interp(parts) => parts
+            .iter()
+            .any(|part| matches!(part, InterpPart::Value(value, _) if !plain(&value.ty))),
+        ExprKind::Binary(BinOp::Eq | BinOp::Ne, a, _) => !plain(&a.ty),
+        ExprKind::Builtin(Builtin::Print | Builtin::Repr | Builtin::Hash, values) => {
+            values.iter().any(|value| !plain(&value.ty))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the expression names storage: a variable, or a field or element.
@@ -565,6 +589,20 @@ impl Gen<'_> {
                 if let Some((ty, place)) = emptied {
                     self.zero(&ty, &place);
                 }
+                // What may wait answers at once when what waits is cancelled, and the
+                // cancellation is delivered here, before its answer is looked at.
+                if crate::intrinsics::waits(name) {
+                    // What it answered is owned first, so that the pad drops it if the
+                    // check unwinds.
+                    if self.droppable(&expr.ty) {
+                        let slot = self.temp(&expr.ty);
+                        let llty = self.llty(&expr.ty);
+                        self.emit(format!("store {llty} {result}, ptr {slot}"));
+                        self.cancel_check();
+                        return self.take(&expr.ty, &slot);
+                    }
+                    self.cancel_check();
+                }
                 result
             }
             ExprKind::Builtin(builtin, args) => self.gen_builtin(*builtin, args, expr, None),
@@ -772,7 +810,9 @@ impl Gen<'_> {
             };
             let b = self.addr(rhs);
             let eq = self.glue(Glue::Eq(ty.clone()));
-            let same = self.value(format!("call i1 {eq}(ptr {a}, ptr {b})"));
+            let same = self.tmp();
+            let unwinds = self.glue_may_unwind(&ty);
+            self.call_or_invoke(Some(same.clone()), &format!("i1 {eq}(ptr {a}, ptr {b})"), unwinds);
             return if op == BinOp::Eq {
                 same
             } else {
@@ -929,7 +969,8 @@ impl Gen<'_> {
             }
             _ => {
                 let fmt = self.glue(Glue::Fmt(ty.clone()));
-                self.emit(format!("call void {fmt}(ptr {slot}, ptr {place})"));
+                let unwinds = self.glue_may_unwind(ty);
+                self.call_or_invoke(None, &format!("void {fmt}(ptr {slot}, ptr {place})"), unwinds);
             }
         }
     }
@@ -939,7 +980,8 @@ impl Gen<'_> {
     fn gen_call(&mut self, func: FnId, args: &[Arg], dest: Option<&str>) -> String {
         let ret = self.p.functions[func].ret.clone();
         let name = self.fn_name(func);
-        self.call(&name, None, args, &ret, dest)
+        let unwinds = self.may_unwind(func);
+        self.call(&name, None, args, &ret, dest, unwinds)
     }
 
     /// A call of a function value: its code, with the value itself as the hidden argument.
@@ -960,11 +1002,21 @@ impl Gen<'_> {
         // lets LLVM see which function a block passed to an inlined callee is, and then
         // inline it too.
         let code = self.value(format!("load ptr, ptr {code_ptr}, !invariant.load !13"));
-        self.call(&code, Some(&value), args, ret, dest)
+        self.call(&code, Some(&value), args, ret, dest, true)
     }
 
     /// Emits a call. `env` is the function value being called, if the call is of one.
-    fn call(&mut self, target: &str, env: Option<&str>, args: &[Arg], ret: &Ty, dest: Option<&str>) -> String {
+    /// `unwinds` says whether what is called may unwind: if it may, the call is an
+    /// `invoke`, when the program unwinds at all.
+    fn call(
+        &mut self,
+        target: &str,
+        env: Option<&str>,
+        args: &[Arg],
+        ret: &Ty,
+        dest: Option<&str>,
+        unwinds: bool,
+    ) -> String {
         let ret = ret.clone();
         // What the call may change: its `var` arguments, and whatever a block passed to it
         // uses, since a block works on the caller's variables (Section 5.4).
@@ -1002,7 +1054,7 @@ impl Gen<'_> {
         let mut operands: Vec<(String, String)> = vec![(String::new(), String::new()); args.len()];
         // Values that move into the callee: taken from their slots just before the call.
         let mut moved: Vec<(usize, String, Ty)> = Vec::new();
-        let mut emptied: Vec<(String, Ty)> = Vec::new();
+        let mut emptied: Vec<(usize, String, Ty)> = Vec::new();
         // The index expressions of `var` arguments, evaluated in their turn.
         let mut var_indices: Vec<Option<Vec<String>>> = vec![None; args.len()];
         // Arguments are evaluated as written, left to right, whatever order the parameters
@@ -1035,7 +1087,7 @@ impl Gen<'_> {
                     if is_aggregate(ty) {
                         let slot = self.eval_temp(&arg.expr);
                         if self.droppable(ty) {
-                            emptied.push((slot.clone(), ty.clone()));
+                            emptied.push((index, slot.clone(), ty.clone()));
                         }
                         operands[index] = (llty, slot);
                     } else if self.droppable(ty) {
@@ -1059,6 +1111,17 @@ impl Gen<'_> {
         for (index, slot, ty) in moved {
             operands[index].1 = self.take(&ty, &slot);
         }
+        // A value moved into a call that may unwind is the callee's from the moment of the
+        // call: it goes in a slot that no scope here owns, so that a pad here does not drop
+        // it after the callee's pad has.
+        if self.unwind && unwinds {
+            for (index, slot, ty) in std::mem::take(&mut emptied) {
+                let given = self.alloca(&ty, false);
+                self.memcpy(&ty, &given, &slot);
+                self.zero(&ty, &slot);
+                operands[index].1 = given;
+            }
+        }
 
         let mut list: Vec<String> = Vec::new();
         let temp;
@@ -1078,14 +1141,20 @@ impl Gen<'_> {
         list.extend(operands.iter().map(|(llty, value)| format!("{llty} {value}")));
         let name = target;
         let result = if is_aggregate(&ret) || matches!(ret, Ty::Unit | Ty::Never | Ty::Unknown) {
-            self.emit(format!("call void {name}({})", list.join(", ")));
+            self.call_or_invoke(None, &format!("void {name}({})", list.join(", ")), unwinds);
             "zeroinitializer".to_string()
         } else {
             let llty = self.llty(&ret);
-            self.value(format!("call {llty} {name}({})", list.join(", ")))
+            let result = self.tmp();
+            self.call_or_invoke(
+                Some(result.clone()),
+                &format!("{llty} {name}({})", list.join(", ")),
+                unwinds,
+            );
+            result
         };
         // The callee dropped what it took; the slots it took from are empty now.
-        for (slot, ty) in emptied {
+        for (_, slot, ty) in emptied {
             self.zero(&ty, &slot);
         }
         result
@@ -1820,7 +1889,8 @@ impl Gen<'_> {
                 self.emit(format!("store ptr {builder}, ptr {slot}"));
                 let fmt = self.glue(Glue::Fmt(args[0].ty.clone()));
                 let place = self.addr(&args[0]);
-                self.emit(format!("call void {fmt}(ptr {slot}, ptr {place})"));
+                let unwinds = self.glue_may_unwind(&args[0].ty);
+                self.call_or_invoke(None, &format!("void {fmt}(ptr {slot}, ptr {place})"), unwinds);
                 self.take(&Ty::Str, &slot)
             }
             Builtin::Hash => {

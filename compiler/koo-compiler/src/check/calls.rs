@@ -140,7 +140,11 @@ impl<'a> Checker<'a> {
                 if let Some(call) = self.own_method_call(name, args, span) {
                     return call;
                 }
-                if self.body_in_prelude
+                // A program may cancel itself, to test unwinding, when it is built with
+                // `KOO_UNWIND_TEST=1`.
+                let test_hook =
+                    name.name == "__cancel_me" && std::env::var_os("KOO_UNWIND_TEST").is_some_and(|value| value == "1");
+                if (self.body_in_prelude || test_hook)
                     && let Some(intrinsic) = name.name.strip_prefix("__").and_then(crate::intrinsics::find)
                 {
                     // The prelude calling the support library.

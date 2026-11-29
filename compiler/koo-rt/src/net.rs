@@ -435,8 +435,13 @@ pub unsafe extern "C" fn koo_net_take(address: *const Header, name: *const Heade
                 }
                 if koo_now_nanos() >= until || crate::http::given_up() {
                     POOLS[pool].turns.done(number);
+                    // A turn it may have been given goes to the next who waits.
+                    let next = POOLS[pool].turns.first();
                     settle(pool);
                     NET.unlock();
+                    if let Some(place) = next {
+                        crate::http::give_turn(place);
+                    }
                     return -failed(
                         TIMEOUT,
                         &[

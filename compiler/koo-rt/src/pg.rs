@@ -1041,20 +1041,23 @@ struct Stop {
 }
 
 static STOPPING: thread::Lock = thread::Lock::new();
-static mut STOPS: [Stop; 64] = [const {
+/// Statements waiting to be stopped. Every request that is cancelled while its handler
+/// waits on a statement adds one, so there is room for thousands at once.
+const MOST_STOPS: usize = 4096;
+static mut STOPS: [Stop; MOST_STOPS] = [const {
     Stop {
         address: [0; 28],
         address_len: 0,
         backend: [0; 8],
     }
-}; 64];
+}; MOST_STOPS];
 static mut STOP_COUNT: usize = 0;
 /// The pipe by which the thread is woken, and the process whose thread it is.
 static mut STOP_PIPE: [i32; 2] = [-1; 2];
 static STOPPER: AtomicI32 = AtomicI32::new(0);
 
 /// Hands the statement that is with the server on a connection to the thread that
-/// tells servers to stop. If there is no thread to be had, or it has sixty-four
+/// tells servers to stop. If there is no thread to be had, or it has `MOST_STOPS`
 /// statements to stop already, the statement runs to its end, as it did before.
 #[allow(static_mut_refs)]
 unsafe fn stop_statement(conn: &Conn) {
@@ -1782,7 +1785,12 @@ unsafe fn check_out(db: &mut Db) -> Option<&mut Conn> {
             // let ask again and again without waiting.)
             if crate::http::given_up() {
                 db.turns.done(number);
+                // A turn it may have been given goes to the next who waits.
+                let next = db.turns.first();
                 POOL.unlock();
+                if let Some(place) = next {
+                    crate::http::give_turn(place);
+                }
                 failed(TIMEOUT, &[GIVEN_UP]);
                 return None;
             }

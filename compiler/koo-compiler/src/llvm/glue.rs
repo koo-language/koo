@@ -91,10 +91,12 @@ impl Gen<'_> {
             Glue::Hash(_) => "i64",
             _ => "void",
         };
-        let mut text = format!("define internal {ret} {name}({params}) {{\nentry:\n");
+        let attrs = self.unwind_attrs();
+        let mut text = format!("define internal {ret} {name}({params}){attrs} {{\nentry:\n");
         text.push_str(&self.f.entry);
         text.push_str("  br label %start\nstart:\n");
         text.push_str(&self.f.body);
+        self.finish_pads(&mut text);
         text.push_str("}\n\n");
         text
     }
@@ -491,7 +493,8 @@ impl Gen<'_> {
     /// Appends the text form of the value at `place` to the string at `%b`.
     fn fmt_at(&mut self, ty: &Ty, place: &str) {
         let fmt = self.glue(Glue::Fmt(ty.clone()));
-        self.emit(format!("call void {fmt}(ptr %b, ptr {place})"));
+        let unwinds = self.glue_may_unwind(ty);
+        self.call_or_invoke(None, &format!("void {fmt}(ptr %b, ptr {place})"), unwinds);
     }
 
     /// The text form of a value (Section 4.6). Inside another value a string is quoted.
@@ -504,7 +507,9 @@ impl Gen<'_> {
             } else {
                 self.value("load ptr, ptr %p")
             };
-            let text = self.value(format!("call ptr {name}(ptr {receiver})"));
+            let text = self.tmp();
+            let unwinds = self.may_unwind(function);
+            self.call_or_invoke(Some(text.clone()), &format!("ptr {name}(ptr {receiver})"), unwinds);
             self.emit(format!("call void @koo_str_append(ptr %b, ptr {text})"));
             let slot = self.alloca(&Ty::Str, false);
             self.emit(format!("store ptr {text}, ptr {slot}"));
@@ -793,7 +798,9 @@ impl Gen<'_> {
         // A map or a set says for itself when two of it are equal.
         if let Some(&function) = self.p.equals.get(ty) {
             let name = self.fn_name(function);
-            let same = self.value(format!("call i1 {name}(ptr {a}, ptr {b})"));
+            let same = self.tmp();
+            let unwinds = self.may_unwind(function);
+            self.call_or_invoke(Some(same.clone()), &format!("i1 {name}(ptr {a}, ptr {b})"), unwinds);
             self.same_or(&same, differ);
             return;
         }
@@ -825,7 +832,9 @@ impl Gen<'_> {
             }
             _ if !inline => {
                 let eq = self.glue(Glue::Eq(ty.clone()));
-                let same = self.value(format!("call i1 {eq}(ptr {a}, ptr {b})"));
+                let same = self.tmp();
+                let unwinds = self.glue_may_unwind(ty);
+                self.call_or_invoke(Some(same.clone()), &format!("i1 {eq}(ptr {a}, ptr {b})"), unwinds);
                 self.same_or(&same, differ);
             }
             Ty::List(element) => {
@@ -977,7 +986,10 @@ impl Gen<'_> {
         // A type whose equality is its own has a hash of its own to go with it.
         if let Some(&function) = self.p.hashes.get(ty) {
             let name = self.fn_name(function);
-            return self.value(format!("call i64 {name}(ptr {place})"));
+            let hash = self.tmp();
+            let unwinds = self.may_unwind(function);
+            self.call_or_invoke(Some(hash.clone()), &format!("i64 {name}(ptr {place})"), unwinds);
+            return hash;
         }
         match ty {
             Ty::Int => {
@@ -996,8 +1008,11 @@ impl Gen<'_> {
                 self.value(format!("call i64 @koo_str_hash(ptr {value})"))
             }
             _ if !inline => {
-                let hash = self.glue(Glue::Hash(ty.clone()));
-                self.value(format!("call i64 {hash}(ptr {place})"))
+                let glue = self.glue(Glue::Hash(ty.clone()));
+                let hash = self.tmp();
+                let unwinds = self.glue_may_unwind(ty);
+                self.call_or_invoke(Some(hash.clone()), &format!("i64 {glue}(ptr {place})"), unwinds);
+                hash
             }
             Ty::List(element) => {
                 let list = self.load(ty, place);

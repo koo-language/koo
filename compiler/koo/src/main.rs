@@ -11,6 +11,10 @@ use koo_syntax::{Diagnostic, SourceMap, Sourced, dump, parse_file};
 /// The support library, built by `build.rs` and linked into every program.
 static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libkoo_rt.a"));
 
+/// The personality, stop function and guard that unwinding uses, compiled for each program
+/// by the clang that builds it, for its target (`koo-rt/src/unwind.c`).
+static UNWIND: &str = include_str!("../../koo-rt/src/unwind.c");
+
 /// A kind of machine that `koo build --target` builds a program for, on this machine or
 /// on one of another kind.
 struct Target {
@@ -23,7 +27,7 @@ struct Target {
     here: bool,
     /// The support library and the C library for it, as `build.rs` left them: each a
     /// file's name and what is in it, which is nothing in a compiler built without them.
-    parts: [(&'static str, &'static [u8]); 7],
+    parts: [(&'static str, &'static [u8]); 8],
 }
 
 macro_rules! parts {
@@ -34,7 +38,7 @@ macro_rules! parts {
 
 /// What comes before a program's own code where it is linked, and what comes after.
 const BEFORE: [&str; 3] = ["crt1.o", "crti.o", "crtbegin.o"];
-const LIBRARIES: [&str; 2] = ["libkoo_rt.a", "libc.a"];
+const LIBRARIES: [&str; 3] = ["libkoo_rt.a", "libunwind.a", "libc.a"];
 const AFTER: [&str; 2] = ["crtend.o", "crtn.o"];
 
 static TARGETS: [Target; 2] = [
@@ -43,14 +47,14 @@ static TARGETS: [Target; 2] = [
         triple: "aarch64-unknown-linux-musl",
         architecture: "aarch64",
         here: cfg!(all(target_os = "linux", target_arch = "aarch64")),
-        parts: parts!("linux-arm64": "crt1.o", "crti.o", "crtbegin.o", "libkoo_rt.a", "libc.a", "crtend.o", "crtn.o"),
+        parts: parts!("linux-arm64": "crt1.o", "crti.o", "crtbegin.o", "libkoo_rt.a", "libunwind.a", "libc.a", "crtend.o", "crtn.o"),
     },
     Target {
         name: "linux-x86-64",
         triple: "x86_64-unknown-linux-musl",
         architecture: "x86-64",
         here: cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        parts: parts!("linux-x86-64": "crt1.o", "crti.o", "crtbegin.o", "libkoo_rt.a", "libc.a", "crtend.o", "crtn.o"),
+        parts: parts!("linux-x86-64": "crt1.o", "crti.o", "crtbegin.o", "libkoo_rt.a", "libunwind.a", "libc.a", "crtend.o", "crtn.o"),
     },
 ];
 
@@ -698,7 +702,11 @@ fn build(args: &[String], mode: Mode, program_args: &[std::ffi::OsString]) -> Ex
         let mut ir: String = ir
             .lines()
             .map(|line| match line.strip_suffix(" {") {
-                Some(head) if line.starts_with("define ") => format!("{head} sanitize_{sanitizer} {{\n"),
+                // Before the personality, if the function has one: attributes come first.
+                Some(head) if line.starts_with("define ") => match head.split_once(" personality ") {
+                    Some((before, after)) => format!("{before} sanitize_{sanitizer} personality {after} {{\n"),
+                    None => format!("{head} sanitize_{sanitizer} {{\n"),
+                },
                 _ => format!("{line}\n"),
             })
             .collect();
@@ -839,11 +847,37 @@ fn build(args: &[String], mode: Mode, program_args: &[std::ffi::OsString]) -> Ex
         .arg(if release { "-O3" } else { "-O0" })
         .arg("-Wno-override-module");
     let object = dir.path.join("program.o");
+    // What unwinding needs, compiled on its own: it is C, for the program's target.
+    let unwind_source = dir.path.join("unwind.c");
+    let unwind_object = dir.path.join("unwind.o");
+    let unwind_built = std::fs::write(&unwind_source, UNWIND).is_ok() && {
+        let mut unwind = Command::new(&compiler);
+        if let Some(target) = cross {
+            unwind.arg(format!("--target={}", target.triple));
+        }
+        // It includes no header, so that it is built alike for every machine.
+        unwind
+            .args(["-O2", "-ffreestanding", "-nostdinc", "-funwind-tables", "-c"])
+            .arg(&unwind_source)
+            .arg("-o")
+            .arg(&unwind_object)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !unwind_built {
+        dir.keep = true;
+        eprintln!(
+            "koo: `{compiler}` could not compile what unwinding needs. This is a bug in the compiler; it is in {}",
+            dir.path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let status = match cross {
         // What the program does not use of the support library is left out of it, the
         // time zones (`koo-rt/src/zone.rs`) among them.
         None => clang
             .arg(&ir_path)
+            .arg(&unwind_object)
             .arg(&runtime)
             .arg(if cfg!(target_os = "macos") {
                 "-Wl,-dead_strip"
@@ -956,6 +990,7 @@ fn build(args: &[String], mode: Mode, program_args: &[std::ffi::OsString]) -> Ex
             .arg(&executable)
             .args(BEFORE.map(|part| dir.path.join(part)))
             .arg(&object)
+            .arg(&unwind_object)
             .arg("--start-group")
             .args(LIBRARIES.map(|part| dir.path.join(part)))
             .arg("--end-group")

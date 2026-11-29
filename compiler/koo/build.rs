@@ -89,7 +89,15 @@ fn main() {
             }
         }
     };
-    const PARTS: [&str; 6] = ["crt1.o", "crti.o", "crtbegin.o", "crtend.o", "crtn.o", "libc.a"];
+    const PARTS: [&str; 7] = [
+        "crt1.o",
+        "crti.o",
+        "crtbegin.o",
+        "crtend.o",
+        "crtn.o",
+        "libc.a",
+        "libunwind.a",
+    ];
     for (name, triple) in [
         ("linux-arm64", "aarch64-unknown-linux-musl"),
         ("linux-x86-64", "x86_64-unknown-linux-musl"),

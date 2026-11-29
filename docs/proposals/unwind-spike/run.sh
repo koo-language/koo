@@ -37,6 +37,12 @@
 # Note: boundary CFA + 16 does NOT fail, because the frame one level up has exactly that
 # CFA. The runtime must record the boundary frame's own CFA, never an offset from it.
 #
+# The runtime does not stop this way after all. In compiler output on arm64,
+# __builtin_dwarf_cfa in the guard gave an address 16 bytes from the one the unwinder
+# gave the same frame, so no frame matched. koo-rt/src/unwind.c stops at the first frame
+# whose instruction pointer is the guard's own return address instead
+# (docs/proposals/concurrency.md, 4.3 step 5).
+#
 # Passed on 2026-11-28 in every configuration, at -O3:
 #   macOS arm64;
 #   Linux arm64: glibc dynamic, glibc static, and musl static;

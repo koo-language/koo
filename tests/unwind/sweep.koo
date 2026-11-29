@@ -1,0 +1,138 @@
+// One request after another is cancelled at each check in turn (KOO_UNWIND_SWEEP, with
+// the program built with KOO_UNWIND_EVERY=1 so that every pass of a loop checks), and
+// nothing may leak or be dropped twice (`cancellation_unwinds` in the tests).
+import std/http
+import std/time
+
+type Item = { name: string, tags: [string], count: int }
+
+enum Shape {
+    Circle { label: string, r: int }
+    Box { label: string, sides: [int] }
+    Empty
+}
+
+error Bad { why: string }
+
+type Tag = { label: string, n: int }
+
+// A text form of its own, with a loop in it.
+fn (self: Tag) to_string() -> string {
+    var out := self.label
+    for i in 0..self.n {
+        out = "{out}-{i}"
+    }
+    return out
+}
+
+// Prints a value whose text form is its own, with nothing else that unwinds.
+fn show(tag: Tag) {
+    print(tag)
+}
+
+fn grow(s: string, n: int) -> string {
+    var out := s
+    for i in 0..n {
+        out = "{out}{i}"
+    }
+    return out
+}
+
+fn maybe(n: int) -> string ! Bad {
+    if n > 100 {
+        fail Bad { why: "too big {n}" }
+    }
+    return grow("m", n)
+}
+
+fn find(xs: [string], key: string) -> string? {
+    for x in xs {
+        if x == key {
+            return x
+        }
+    }
+    return none
+}
+
+fn describe(shape: Shape) -> string {
+    return match shape {
+        Circle { label, r } => "{grow(label, 2)} r{r}"
+        Box { label, sides } => "{label} {sides.len} {grow("b", sides.len)}"
+        Empty => grow("empty", 1)
+    }
+}
+
+fn build(n: int) -> Item {
+    var tags: [string] = []
+    for i in 0..n {
+        tags.push("t{i}")
+    }
+    return Item { name: grow("item", n), tags: tags, count: tags.len }
+}
+
+fn mixed(n: int) -> string ! Bad {
+    // A temporary held while a later part may unwind, and `?` in the middle.
+    text := "{grow("a", 2)} {maybe(n)?} {grow("c", 2)}"
+    return text
+}
+
+fn recurse(n: int, acc: [string]) -> [string] {
+    if n == 0 {
+        return acc
+    }
+    var more := acc
+    more.push(grow("r", n))
+    return recurse(n - 1, more)
+}
+
+fn work() -> string ! Bad {
+    // x = f(x)
+    var s := "start"
+    for i in 0..3 {
+        s = grow(s, 2)
+    }
+    // A loop that only pushes.
+    var xs: [string] = []
+    for i in 0..4 {
+        xs.push("x{i}")
+    }
+    // Closures that capture, through the library's loops.
+    suffix := grow("suf", 1)
+    mapped := xs.map(x -> "{x}{suffix}")
+    kept := mapped.filter(x -> x.len > 2)
+    // Match bindings.
+    shapes := [Shape.Circle { label: "c", r: 2 }, Shape.Box { label: "b", sides: [1, 2, 3] }, Shape.Empty]
+    var described: [string] = []
+    for shape in shapes {
+        described.push(describe(shape))
+    }
+    // An optional, and `else`.
+    found := find(kept, "x1suf1") else grow("none", 1)
+    // A struct built in place from calls.
+    item := build(3)
+    // `?` in the middle of an expression.
+    m := mixed(3)?
+    deep := recurse(3, [grow("seed", 1)])
+    // Glue that calls the program's own code: a text form beside live strings, and
+    // the equality of maps, which the library writes with loops.
+    tag := Tag { label: grow("tag", 1), n: 3 }
+    shown := "{grow("left", 1)} {tag} {grow("right", 1)}"
+    show(tag)
+    a := ["x": grow("v", 1), "y": "w"]
+    b := ["x": grow("v", 1), "y": "w"]
+    same := a == b
+    return "{s.len} {kept.len} {described.len} {found} {item.count} {m.len} {deep.len} {shown.len} {same}"
+}
+
+fn main() ! http.Error {
+    var app := http.App.new()
+    app.get("/sweep", req -> {
+        text := work() else "failed"
+        return http.text(text)
+    })
+    app.get("/slow", req -> {
+        time.sleep(40s)
+        return http.text("slow")
+    })
+    app.serve(workers: 1)?
+}

@@ -40,6 +40,7 @@ mod exprs;
 mod glue;
 mod stmts;
 mod unique;
+mod unwinds;
 
 /// The reference count of a static value. It is never freed.
 /// The count of a constant, which is never counted (see `@koo.retain` below).
@@ -72,7 +73,16 @@ pub fn emit(program: &Program, sources: &SourceMap, prelude_src: &str) -> String
         static_closures: Vec::new(),
         fn_refs: Vec::new(),
         f: FnState::default(),
+        unwind: unwinds(),
+        may_unwind: Vec::new(),
+        recursive: Vec::new(),
+        glue_unwinds: false,
     };
+    if generator.unwind {
+        // Glue that writes, compares or hashes a value may call a function of the
+        // program's own for it, and so may unwind if any such function may.
+        (generator.may_unwind, generator.recursive, generator.glue_unwinds) = unwinds::may_unwind(program);
+    }
     generator.module()
 }
 
@@ -128,6 +138,13 @@ struct FnState {
     ret: Ty,
     /// Blocks that report a panic, by message and line.
     panics: Vec<(String, usize, usize)>,
+    /// Cleanup pads: a block that a call unwinds to, and the slots it drops, innermost
+    /// first. Calls whose drops are the same share one.
+    pads: Vec<(String, Vec<(String, Ty)>)>,
+    pad_ids: HashMap<String, String>,
+    /// Whether the function is one that may not unwind (`unwinds.rs`): it must then make
+    /// no call that may.
+    nounwind: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -172,6 +189,20 @@ struct Gen<'a> {
     static_closures: Vec<FnId>,
     fn_refs: Vec<FnId>,
     f: FnState,
+    /// Whether calls unwind when what they run is cancelled (docs/proposals/concurrency.md,
+    /// 4.3). Always; the flag says where the code for unwinding is.
+    unwind: bool,
+    /// For each function, whether it may unwind, and whether it can be reached
+    /// recursively (`unwinds.rs`): only when the program unwinds.
+    may_unwind: Vec<bool>,
+    recursive: Vec<bool>,
+    /// Whether a call of glue that writes, compares or hashes may unwind.
+    glue_unwinds: bool,
+}
+
+/// Whether the program is compiled to unwind (`Gen::unwind`): always.
+fn unwinds() -> bool {
+    true
 }
 
 fn is_aggregate(ty: &Ty) -> bool {
@@ -229,6 +260,8 @@ const TBAA: &str = r#"
 !14 = !{i64 24}
 !15 = !{i64 8}
 !16 = !{i64 16}
+!17 = !{!"branch_weights", i32 2000, i32 1}
+!18 = !{!"branch_weights", i32 1, i32 1023}
 "#;
 
 fn escape_bytes(bytes: &[u8]) -> String {
@@ -563,6 +596,112 @@ impl<'a> Gen<'a> {
 
     // ---- scopes and ownership -----------------------------------------------------------
 
+    /// Whether a call of glue that writes, compares or hashes a value of the type may
+    /// unwind: by the same test as the analysis's (`unwinds::plain`), so that the two agree.
+    fn glue_may_unwind(&self, ty: &Ty) -> bool {
+        self.glue_unwinds && !unwinds::plain(ty)
+    }
+
+    /// Whether a call of the function may unwind.
+    fn may_unwind(&self, id: FnId) -> bool {
+        self.may_unwind.get(id).copied().unwrap_or(true)
+    }
+
+    /// What every function says of itself when the program unwinds: that it has the
+    /// tables the unwinder reads, and which personality reads its cleanup pads.
+    fn unwind_attrs(&self) -> &'static str {
+        if self.unwind {
+            " uwtable personality ptr @koo_personality"
+        } else {
+            ""
+        }
+    }
+
+    /// The cleanup pad for a call made here: it drops what an early return from here
+    /// would drop, and goes on unwinding.
+    fn pad(&mut self) -> String {
+        let mut drops = Vec::new();
+        for scope in self.f.scopes.iter().rev() {
+            for (slot, ty) in scope.drops.iter().rev() {
+                drops.push((slot.clone(), ty.clone()));
+            }
+        }
+        let key = format!("{drops:?}");
+        if let Some(label) = self.f.pad_ids.get(&key) {
+            return label.clone();
+        }
+        let label = self.new_label("pad");
+        self.f.pad_ids.insert(key, label.clone());
+        self.f.pads.push((label.clone(), drops));
+        label
+    }
+
+    /// Writes the function's cleanup pads at its end.
+    fn finish_pads(&mut self, text: &mut String) {
+        let pads = std::mem::take(&mut self.f.pads);
+        self.f.pad_ids.clear();
+        for (label, drops) in pads {
+            let _ = writeln!(text, "{label}:\n  %lp.{label} = landingpad {{ ptr, i32 }} cleanup");
+            for (slot, ty) in drops {
+                let drop = self.glue(Glue::Drop(ty));
+                let _ = writeln!(text, "  call void {drop}(ptr {slot})");
+            }
+            let _ = writeln!(text, "  resume {{ ptr, i32 }} %lp.{label}");
+        }
+    }
+
+    /// Emits a call that may unwind: `call` when the program does not unwind, `invoke`
+    /// with the pad for here when it does. `def` names the value it defines, if any.
+    fn call_or_invoke(&mut self, def: Option<String>, call: &str, unwinds: bool) {
+        let prefix = def.map(|name| format!("{name} = ")).unwrap_or_default();
+        if !self.unwind || !unwinds {
+            self.emit(format!("{prefix}call {call}"));
+            return;
+        }
+        // The analysis and the code must agree: a function said not to unwind that makes
+        // a call which may is a bug in the analysis, and would be one in the program.
+        assert!(
+            !self.f.nounwind,
+            "internal error: `{}` was found unable to unwind, and makes a call that may: {call}",
+            self.p.functions[self.f.id].name
+        );
+        let pad = self.pad();
+        let next = self.new_label("ok");
+        self.emit(format!("{prefix}invoke {call} to label %{next} unwind label %{pad}"));
+        let _ = writeln!(self.f.body, "{next}:");
+    }
+
+    /// At the back edge of a loop, and after what may wait: unwinds, if what runs here
+    /// is cancelled.
+    fn cancel_check(&mut self) {
+        if !self.unwind || self.f.terminated {
+            return;
+        }
+        let pending = self.value("load atomic i64, ptr @koo_pending monotonic, align 8");
+        let none = self.value(format!("icmp eq i64 {pending}, 0"));
+        let go = self.new_label("go");
+        let check = self.new_label("check");
+        self.terminate(format!("br i1 {none}, label %{go}, label %{check}, !prof !17"));
+        let _ = writeln!(self.f.body, "{check}:");
+        self.f.terminated = false;
+        let cancelled = self.value("call zeroext i1 @koo_cancel_point()");
+        let raise = self.new_label("raise");
+        self.cond_br(&cancelled, &raise, &go);
+        let _ = writeln!(self.f.body, "{raise}:");
+        self.f.terminated = false;
+        let exception = self.value("call ptr @koo_cancel_exception()");
+        let status = self.tmp();
+        self.call_or_invoke(
+            Some(status),
+            &format!("i32 @_Unwind_ForcedUnwind(ptr {exception}, ptr @koo_unwind_stop, ptr null)"),
+            true,
+        );
+        self.emit("call void @koo_unwind_failed()");
+        self.terminate("unreachable");
+        let _ = writeln!(self.f.body, "{go}:");
+        self.f.terminated = false;
+    }
+
     fn push_scope(&mut self, kind: ScopeKind) {
         self.f.scopes.push(Scope {
             kind,
@@ -806,6 +945,7 @@ impl<'a> Gen<'a> {
             file: self.sources.location(function.span.start).0.to_string(),
             ret: function.ret.clone(),
             locals: vec![None; function.locals.len()],
+            nounwind: self.unwind && !self.may_unwind(id),
             ..FnState::default()
         };
         self.push_scope(ScopeKind::Function);
@@ -842,6 +982,11 @@ impl<'a> Gen<'a> {
             self.f.called_from = self.f.locals[function.params - 1].clone();
         }
 
+        // A function that can be reached recursively checks for cancellation as it
+        // begins: recursion is where a computation without a loop goes on for long.
+        if self.unwind && self.recursive.get(id).copied().unwrap_or(false) {
+            self.cancel_check();
+        }
         self.block_body(&function.body, None);
         // Reaching the end returns `()`.
         if !self.f.terminated {
@@ -867,10 +1012,21 @@ impl<'a> Gen<'a> {
             self.llty(&function.ret)
         };
         let name = self.fn_name(id);
-        let mut text = format!("define internal {ret} {name}({}) {{\nentry:\n", params.join(", "));
+        // A function that may not unwind says so, which lets LLVM drop what it keeps for
+        // unwinding around calls of it.
+        let attrs = if self.unwind && !self.may_unwind(id) {
+            " nounwind uwtable personality ptr @koo_personality"
+        } else {
+            self.unwind_attrs()
+        };
+        let mut text = format!(
+            "define internal {ret} {name}({}){attrs} {{\nentry:\n",
+            params.join(", ")
+        );
         text.push_str(&self.f.entry);
         text.push_str("  br label %start\nstart:\n");
         text.push_str(&self.f.body);
+        self.finish_pads(&mut text);
         // A panic in a function of the library is not at a line of the program: it says
         // which function it was in, which the program called.
         let within = match (self.f.prelude, library_name(&function.name)) {
@@ -931,8 +1087,10 @@ impl<'a> Gen<'a> {
     /// The C `main`: runs the program's `main`, and reports an error it returns. For
     /// `koo test` it runs the test whose number `KOO_TEST` gives, or lists the tests.
     fn entry_point(&mut self) -> String {
+        let attrs = if self.unwind { " uwtable" } else { "" };
         let mut text =
-            String::from("define i32 @main(i32 %argc, ptr %argv) {\n  call void @koo_init(i32 %argc, ptr %argv)\n");
+            format!("define i32 @main(i32 %argc, ptr %argv){attrs} {{\n  call void @koo_init(i32 %argc, ptr %argv)\n");
+
         // What runs a message that was told to an actor (`koo-rt/src/actor.rs`).
         if self.p.functions.iter().any(|function| function.name == "a__job") {
             text.push_str("  call void @koo_actor_runner(ptr @\"koo.a__job\")\n");
@@ -992,6 +1150,13 @@ declare void @koo_panic_str_from(ptr, ptr, ptr) noreturn cold
 declare void @koo_main_failed(ptr) noreturn cold
 declare void @koo_flush()
 declare void @koo_exit_main()
+@koo_pending = external global i64
+declare zeroext i1 @koo_cancel_point() nounwind willreturn
+declare ptr @koo_cancel_exception()
+declare i32 @_Unwind_ForcedUnwind(ptr, ptr, ptr)
+declare i32 @koo_unwind_stop(i32, i32, i64, ptr, ptr, ptr)
+declare i32 @koo_personality(...)
+declare void @koo_unwind_failed() noreturn cold
 declare i32 @_setjmp(ptr) returns_twice
 declare ptr @koo_guard_enter()
 declare void @koo_actor_runner(ptr)
@@ -1023,6 +1188,7 @@ declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
 declare i64 @llvm.smin.i64(i64, i64)
+declare i64 @llvm.sadd.sat.i64(i64, i64)
 declare i64 @llvm.smax.i64(i64, i64)
 declare i64 @llvm.abs.i64(i64, i1)
 declare double @llvm.sqrt.f64(double)

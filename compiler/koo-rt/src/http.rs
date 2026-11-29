@@ -41,10 +41,18 @@ mod stub {
     pub unsafe fn landing() -> Option<(usize, usize)> {
         None
     }
+    pub unsafe fn on_own_stack() -> bool {
+        false
+    }
+    pub unsafe fn running(_: *mut thread::Thread, _: u64) {}
+    pub unsafe fn cancelled() -> bool {
+        false
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn koo_http_cancelled(_: i64) {}
     pub unsafe fn given_up() -> bool {
         false
     }
-    pub unsafe fn leave_if_given_up() {}
     pub unsafe fn cut_short() -> bool {
         false
     }
@@ -67,8 +75,6 @@ mod stub {
     pub fn has_handlers() -> bool {
         false
     }
-    pub unsafe fn asking(_: bool) {}
-    pub unsafe fn leave_if_out_of_grace() {}
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn koo_os_stopping() -> bool {
         false
@@ -2184,6 +2190,8 @@ mod imp {
     #[allow(static_mut_refs)]
     unsafe fn become_worker() {
         unsafe {
+            // A worker has none of the threads of the process it came from: no watcher.
+            run::WATCHER.store(0, core::sync::atomic::Ordering::Release);
             CHILD = true;
             SUPERVISOR = false;
             CHILD_COUNT = 0;
@@ -2268,6 +2276,198 @@ mod imp {
 
     unsafe extern "C" {
         fn alarm(seconds: u32) -> u32;
+    }
+
+    // ---- cancellation (docs/proposals/concurrency.md, 4.7) -------------------------
+
+    /// Whether the handler is cancelled: what waits for it then answers at once, and it
+    /// unwinds at the check that follows (`given_up` has set the cancellation).
+    pub unsafe fn cancelled() -> bool {
+        unsafe { given_up() }
+    }
+
+    /// What the server's thread is running, for the watcher: the block and serial of the
+    /// handler's guard, when its request must be answered, and the client's connection.
+    /// Written by the server's thread alone, and read seqlock style: `SEQ` is odd while it
+    /// is written.
+    mod run {
+        use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize};
+        pub static SEQ: AtomicU64 = AtomicU64::new(0);
+        pub static BLOCK: AtomicUsize = AtomicUsize::new(0);
+        pub static SERIAL: AtomicU64 = AtomicU64::new(0);
+        pub static DEADLINE: AtomicI64 = AtomicI64::new(0);
+        pub static FD: AtomicI32 = AtomicI32::new(-1);
+        /// Whether this process has its watcher.
+        pub static WATCHER: AtomicI32 = AtomicI32::new(0);
+    }
+
+    unsafe fn publish(block: usize, serial: u64, deadline: i64, fd: i32) {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        run::SEQ.fetch_add(1, Relaxed);
+        // The odd sequence is seen before any of what follows.
+        core::sync::atomic::fence(Release);
+        run::BLOCK.store(block, Relaxed);
+        run::SERIAL.store(serial, Relaxed);
+        run::DEADLINE.store(deadline, Relaxed);
+        run::FD.store(fd, Relaxed);
+        run::SEQ.fetch_add(1, Release);
+    }
+
+    /// What the server's thread runs from now: the handler under the guard of `block`
+    /// whose serial is `serial`, or with no block, nothing the watcher looks at.
+    #[allow(static_mut_refs)]
+    pub unsafe fn running(block: *mut thread::Thread, serial: u64) {
+        unsafe {
+            if SERVING == 0 || SERVING != thread::this_thread() {
+                return;
+            }
+            if block.is_null() {
+                publish(0, 0, 0, -1);
+                return;
+            }
+            let fd = if CONNS.len > 0 && !CURRENT.answered && CURRENT.conn < CONNS.len {
+                conn(CURRENT.conn).fd
+            } else {
+                -1
+            };
+            publish(block as usize, serial, PLACES[HERE].deadline, fd);
+            // The first in this process (`become_worker` forgets the watcher of the
+            // process a worker came from).
+            if run::WATCHER.load(core::sync::atomic::Ordering::Acquire) == 0 {
+                run::WATCHER.store(1, core::sync::atomic::Ordering::Release);
+                if !thread::start(watcher) {
+                    run::WATCHER.store(0, core::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// After a switch to `place`: what runs there now, for the watcher.
+    #[allow(static_mut_refs)]
+    unsafe fn running_in(place: usize) {
+        unsafe {
+            let block = PLACES[place].thread;
+            let live = matches!(PLACES[place].doing, Doing::Waiting | Doing::Ready | Doing::Handling)
+                && CONNS.len > 0
+                && !CURRENT.answered
+                && CURRENT.conn < CONNS.len
+                && conn(CURRENT.conn).handling;
+            if live && !block.is_null() && !(*block).guard.is_null() && (*(*block).guard).stops {
+                let serial = (*block).cancel.load(core::sync::atomic::Ordering::Acquire) >> 1;
+                running(block, serial);
+            } else {
+                running(core::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// The watcher: every 10 ms it looks at what the server's thread is running, and
+    /// cancels a handler whose request has had its time or whose client has left. That
+    /// reaches a handler that computes and does not wait, at its next check; one that
+    /// waits is woken by the server's loop.
+    extern "C" fn watcher(_: *mut u8) -> *mut u8 {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        unsafe extern "C" {
+            fn nanosleep(wanted: *const [i64; 2], left: *mut [i64; 2]) -> i32;
+        }
+        unsafe extern "C" {
+            fn getenv(name: *const u8) -> *const u8;
+            fn atoi(text: *const u8) -> i32;
+        }
+        unsafe {
+            let stall = {
+                let text = getenv(c"KOO_WATCHER_STALL_MS".as_ptr() as *const u8);
+                if text.is_null() {
+                    0
+                } else {
+                    atoi(text).clamp(0, 999) as i64
+                }
+            };
+            let mut left_over = [0i64; 2];
+            loop {
+                let mut left = [0i64; 2];
+                nanosleep(&[0, 10_000_000], &mut left);
+                let before = run::SEQ.load(Acquire);
+                if before & 1 != 0 {
+                    continue;
+                }
+                let block = run::BLOCK.load(Relaxed);
+                let serial = run::SERIAL.load(Relaxed);
+                let deadline = run::DEADLINE.load(Relaxed);
+                let fd = run::FD.load(Relaxed);
+                if block == 0 {
+                    continue;
+                }
+                let late = deadline != 0 && nanos() >= deadline;
+                // A client has left when its connection says it has ended and there is
+                // nothing in it to read; looking reads nothing. (The look comes before
+                // the second read of the sequence: a connection closed and its number
+                // given to another meanwhile shows as a sequence that moved.)
+                let left = !late && fd >= 0 && {
+                    let mut byte = [0u8; 1];
+                    recv(fd, byte.as_mut_ptr(), 1, MSG_PEEK | MSG_DONTWAIT) == 0
+                };
+                // What was read above is read before the sequence is read again.
+                core::sync::atomic::fence(Acquire);
+                if (late || left) && run::SEQ.load(Relaxed) == before {
+                    // For the test of this very race: a pause between what the watcher
+                    // read and what it writes, in which the handler may end and another
+                    // begin in its place, whose cancellation word has another serial.
+                    if stall > 0 {
+                        nanosleep(&[0, stall * 1_000_000], &mut left_over);
+                    }
+                    crate::actor::cancel_block(block as *mut thread::Thread, serial);
+                }
+            }
+        }
+    }
+
+    /// What the program's loop says of a handler that was cancelled: its request had its
+    /// time, and is answered 503 and logged as such, or its client left.
+    #[unsafe(no_mangle)]
+    #[allow(static_mut_refs)]
+    pub unsafe extern "C" fn koo_http_cancelled(id: i64) {
+        unsafe {
+            if CURRENT.answered || CURRENT.id != id {
+                return;
+            }
+            // Found out here for a handler the watcher cancelled: the deadline, or the
+            // client that has gone, whose answer is then logged and not sent.
+            let place = &mut PLACES[HERE];
+            if !place.given_up && place.deadline != 0 && nanos() >= place.deadline {
+                place.given_up = true;
+                place.timed_out = true;
+            }
+            // Not its time, so its client: the connection is closed as the loop closes
+            // one whose client has gone, and the answer is logged 499 and not sent.
+            if !place.timed_out {
+                let index = CURRENT.conn;
+                let fd = conn(index).fd;
+                let mut byte = [0u8; 1];
+                if fd >= 0
+                    && conn(index).generation == CURRENT.generation
+                    && recv(fd, byte.as_mut_ptr(), 1, MSG_PEEK | MSG_DONTWAIT) == 0
+                {
+                    shut(index);
+                }
+            }
+            PLACES[HERE].given_up = true;
+            let body = b"Service Unavailable\n";
+            let kind = new_str(b"text/plain; charset=utf-8");
+            let none = new_str(b"");
+            let text = new_str(body);
+            koo_http_respond(id, 503, kind, none, text);
+            for made in [kind, none, text] {
+                crate::koo_free(made as *mut u8);
+            }
+        }
+    }
+
+    /// Whether the thread is the server's, running a handler in a place with a stack of
+    /// its own (`fiber.rs`) rather than on the thread's.
+    #[allow(static_mut_refs)]
+    pub unsafe fn on_own_stack() -> bool {
+        unsafe { SERVING != 0 && SERVING == thread::this_thread() && !PLACES[HERE].stack.is_null() }
     }
 
     /// Where a handler that has run out of stack is to go on, and on what stack: the
@@ -2404,6 +2604,13 @@ mod imp {
                     && place.current.generation == generation;
                 if its {
                     place.given_up = true;
+                    // It is cancelled now, so that it does not go on computing when it
+                    // resumes, however it was woken.
+                    let block = place.thread;
+                    if !block.is_null() && !(*block).guard.is_null() && (*(*block).guard).stops {
+                        let serial = (*block).cancel.load(core::sync::atomic::Ordering::Acquire) >> 1;
+                        crate::actor::cancel_block(block, serial);
+                    }
                     if place.doing == Doing::Waiting {
                         place.late = true;
                         place.doing = Doing::Ready;
@@ -2431,6 +2638,11 @@ mod imp {
                 place.given_up = true;
                 place.timed_out = true;
             }
+            // A request given up is a handler cancelled: it unwinds at its next check,
+            // which follows whatever said so at once.
+            if place.given_up {
+                crate::actor::koo_cancel_me();
+            }
             place.given_up
         }
     }
@@ -2441,115 +2653,12 @@ mod imp {
         unsafe { REQUEST_TIME = nanos.max(0) };
     }
 
-    /// Ends the handler of a request that was given up, as a panic would and without a
-    /// word. What the handler held is not given back, as after a panic, so this is for
-    /// where there is nothing else to do: an ask of an actor in another process, which
-    /// has no way to fail. Called only where a panic might be, with nothing of the
-    /// support library's in the middle of being used.
-    pub unsafe fn leave_if_given_up() {
-        unsafe {
-            if given_up() && !thread::me().guard.is_null() {
-                {
-                    ENDED_QUIETLY = true;
-                    crate::actor::leave()
-                };
-            }
-        }
-    }
-
     /// Asked where a handler is about to begin something that waits: a sleep, a
     /// statement, a request to another server. If its request was given up it begins
-    /// nothing, and the caller says so in its own way, as it would say that the time
-    /// had run out; the handler then runs on to its end, which with nothing to wait
-    /// for comes soon, and gives back what it held as any handler does. One that goes
-    /// on beginning things all the same, in a loop that tries again, is ended.
-    #[allow(static_mut_refs)]
+    /// nothing, and says so as it would say that the time had run out: the handler is
+    /// cancelled already, and unwinds at the check that follows (`given_up`).
     pub unsafe fn cut_short() -> bool {
-        unsafe {
-            if !given_up() {
-                return false;
-            }
-            PLACES[HERE].cut += 1;
-            if PLACES[HERE].cut > MOST_CUT {
-                leave_if_given_up();
-            }
-            // What it would have waited for, it does not wait for; but the others
-            // have their turn here as they would have had it, or a handler that works
-            // between its waits would keep the thread, now that it has no waits, until
-            // it was done.
-            give_way();
-            true
-        }
-    }
-
-    /// Lets the loop go round once, for the other handlers and for what has arrived,
-    /// and comes back.
-    #[allow(static_mut_refs)]
-    unsafe fn give_way() {
-        unsafe {
-            if !may_leave() {
-                return;
-            }
-            let Some(next) = another_place() else { return };
-            let here = HERE;
-            PLACES[here].serial = (PLACES[here].serial + 1) & 0xff_ffff;
-            PLACES[here].fd = -1;
-            // A wait for a time that has come.
-            PLACES[here].until = nanos();
-            PLACES[here].late = false;
-            PLACES[here].doing = Doing::Waiting;
-            go_to(next);
-            PLACES[here].doing = Doing::Handling;
-        }
-    }
-
-    /// How long a handler whose request was given up is still let wait for the answer
-    /// of an actor it asks, in nanoseconds.
-    const ASK_GRACE: i64 = 1_000_000_000;
-
-    /// Said by a handler that begins to ask an actor in another process, and when it
-    /// is done. An ask has no way to fail, so a handler that was not let wait for the
-    /// answer could only be ended there, as a panic ends one, leaving behind what it
-    /// held; and most answers are a moment away. So a handler whose request was given
-    /// up is let wait a second more for the answers of what it asks, in all, and then
-    /// comes to its end by returning, as any handler does. Only one whose actor takes
-    /// longer than that is ended.
-    #[allow(static_mut_refs)]
-    pub unsafe fn asking(on: bool) {
-        unsafe {
-            if SERVER.load(core::sync::atomic::Ordering::Acquire) == thread::this_thread() && SIDE_BY_SIDE {
-                PLACES[HERE].asking = on;
-            }
-        }
-    }
-
-    /// Whether the handler's request was given up and the second it had for the
-    /// answers of actors is over. The second begins when this is first asked.
-    #[allow(static_mut_refs)]
-    unsafe fn out_of_grace() -> bool {
-        unsafe {
-            if !given_up() {
-                return false;
-            }
-            let place = &mut PLACES[HERE];
-            if place.grace == 0 {
-                place.grace = nanos() + ASK_GRACE;
-            }
-            nanos() >= place.grace
-        }
-    }
-
-    /// Ends the handler, as `leave_if_given_up` does, if that second is over.
-    pub unsafe fn leave_if_out_of_grace() {
-        unsafe {
-            if out_of_grace() && !thread::me().guard.is_null() {
-                PLACES[HERE].asking = false;
-                {
-                    ENDED_QUIETLY = true;
-                    crate::actor::leave()
-                };
-            }
-        }
+        unsafe { given_up() }
     }
 
     /// Whether what holds something is a handler of this very thread that is waiting
@@ -2569,12 +2678,6 @@ mod imp {
                     .any(|(place, at)| place != HERE && at.thread as usize == holder && at.doing != Doing::Driving)
         }
     }
-
-    /// How many things that wait a handler whose request was given up may begin. A
-    /// loop that looks for something a hundred times, with a sleep between, ends by
-    /// itself well inside it, giving back what it held; one that would never end is
-    /// ended, which is better than a thread that turns without end.
-    const MOST_CUT: u32 = 10_000;
 
     /// Whether the request being answered was given up, for the program's own loop,
     /// which then keeps what the handler failed with out of the log.
@@ -2944,14 +3047,6 @@ mod imp {
         /// there then, and is told.
         deadline: i64,
         timed_out: bool,
-        /// Whether its handler is asking an actor in another process, and until when
-        /// one whose request was given up is still let wait for the actor's answer
-        /// (0 before it has had to be decided). See `asking`.
-        asking: bool,
-        grace: i64,
-        /// How many times a handler whose request was given up has gone on to begin
-        /// something that waits: one that does so without end is ended (`cut_short`).
-        cut: u32,
         /// The number of its wait, which the queue says back with what it waited for:
         /// word of an earlier wait, come late, is not taken for word of this one.
         serial: u32,
@@ -2971,9 +3066,6 @@ mod imp {
         given_up: false,
         deadline: 0,
         timed_out: false,
-        asking: false,
-        grace: 0,
-        cut: 0,
         serial: 0,
         current: NO_CURRENT,
     };
@@ -3003,6 +3095,7 @@ mod imp {
             CURRENT = PLACES[next].current;
             HERE = next;
             thread::become_block(PLACES[next].thread);
+            running_in(next);
             fiber::switch(&mut PLACES[from].sp, PLACES[next].sp);
         }
     }
@@ -3089,58 +3182,46 @@ mod imp {
                 return fiber::Waited::NotHere;
             }
             // A handler whose request was given up waits for nothing: whatever it
-            // asked for is said not to have come in time, which those who wait know
-            // what to do about, and it ends at the next place where it can. (Except
-            // for the answer of an actor it asks, for a second: see `asking`.)
-            if given_up() && (!PLACES[HERE].asking || out_of_grace()) {
+            // asked for is said not to have come in time, and it unwinds at the check
+            // that follows (`given_up`).
+            if given_up() {
                 return fiber::Waited::TimeUp;
             }
             let here = HERE;
-            let asked_until = until;
-            loop {
-                // (Where the loop goes on meanwhile is found each time: the place it
-                // went on in before may have a handler of its own by now.)
-                let Some(next) = another_place() else {
-                    return fiber::Waited::NotHere;
-                };
-                // No wait of a handler's is longer than the time its request has left;
-                // nor, once that is over, than what it is still given for an actor.
-                let mut until = asked_until;
-                for limit in [PLACES[here].deadline, PLACES[here].grace] {
-                    if limit != 0 && limit > nanos() && (until == 0 || limit < until) {
-                        until = limit;
-                    }
-                }
-                if PLACES[here].given_up && PLACES[here].grace != 0 && (until == 0 || PLACES[here].grace < until) {
-                    until = PLACES[here].grace;
-                }
-                PLACES[here].serial = (PLACES[here].serial + 1) & 0xff_ffff;
-                if fd >= 0 {
-                    sys::watch_once(QUEUE, fd, write, PLACE | (PLACES[here].serial as usize) << 8 | here);
-                }
-                PLACES[here].fd = fd;
-                PLACES[here].until = until;
-                PLACES[here].late = false;
-                PLACES[here].doing = Doing::Waiting;
-                go_to(next);
-                // The loop came back here: what was waited for has come, or the time has.
-                PLACES[here].doing = Doing::Handling;
-                let late = PLACES[here].late;
-                if fd >= 0 {
-                    sys::unwatch(QUEUE, fd, write, !late);
-                }
-                if !late {
-                    return fiber::Waited::Came;
-                }
-                // The time that came may be the wait's own, or that of the request,
-                // which is then given up (found here), or its client may have left.
-                // A handler that is asking an actor waits on, for what it is given.
-                let own = asked_until != 0 && nanos() >= asked_until;
-                if !own && given_up() && PLACES[here].asking && !out_of_grace() {
-                    continue;
-                }
-                return fiber::Waited::TimeUp;
+            let Some(next) = another_place() else {
+                return fiber::Waited::NotHere;
+            };
+            // No wait of a handler's is longer than the time its request has left.
+            let mut until = until;
+            let limit = PLACES[here].deadline;
+            if limit != 0 && limit > nanos() && (until == 0 || limit < until) {
+                until = limit;
             }
+            PLACES[here].serial = (PLACES[here].serial + 1) & 0xff_ffff;
+            if fd >= 0 {
+                sys::watch_once(QUEUE, fd, write, PLACE | (PLACES[here].serial as usize) << 8 | here);
+            }
+            PLACES[here].fd = fd;
+            PLACES[here].until = until;
+            PLACES[here].late = false;
+            PLACES[here].doing = Doing::Waiting;
+            go_to(next);
+            // The loop came back here: what was waited for has come, or the time has.
+            PLACES[here].doing = Doing::Handling;
+            // Every resume looks whether the request was given up meanwhile, its time
+            // over or its client gone, which cancels the handler (`given_up`): then it
+            // unwinds at the check that follows, whatever came.
+            given_up();
+            let late = PLACES[here].late;
+            if fd >= 0 {
+                sys::unwatch(QUEUE, fd, write, !late);
+            }
+            if !late {
+                return fiber::Waited::Came;
+            }
+            // The time that came may be the wait's own, or that of the request, or its
+            // client may have left: the last two have cancelled the handler above.
+            fiber::Waited::TimeUp
         }
     }
 
@@ -3223,9 +3304,6 @@ mod imp {
     /// answers it has begun.
     const DRAIN: i64 = 30_000_000_000;
 
-    /// Whether the handler that is coming back as a panic does was ended on purpose.
-    static mut ENDED_QUIETLY: bool = false;
-
     /// How many handlers have panicked in this process.
     static mut PANICS: usize = 0;
     /// After so many, a worker is done: what a panic leaves behind it is not given
@@ -3237,11 +3315,11 @@ mod imp {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn koo_http_panicked() {
         unsafe {
-            // (A handler that was ended without a word, its request given up, comes
-            // back the way a panic does, and is none.)
-            let quietly = ENDED_QUIETLY;
-            ENDED_QUIETLY = false;
-            if !quietly && let Some(counts) = counts() {
+            // What ran has ended: the watcher has nothing to look at, and a cancellation
+            // it may have set meanwhile is for nobody.
+            running(core::ptr::null_mut(), 0);
+            crate::actor::clear_cancel(thread::me());
+            if let Some(counts) = counts() {
                 counts.panics.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             crate::thread::me().json_wire = false;
@@ -3352,9 +3430,6 @@ mod imp {
             PLACES[HERE].given_up = false;
             PLACES[HERE].deadline = 0;
             PLACES[HERE].timed_out = false;
-            PLACES[HERE].asking = false;
-            PLACES[HERE].grace = 0;
-            PLACES[HERE].cut = 0;
             loop {
                 if ENDING {
                     // Every place's loop ends, the first place's last: it is the one

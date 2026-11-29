@@ -1,0 +1,23 @@
+// A request that ends of itself past its time, and one right after it in the same place,
+// while the watcher is made to pause between what it reads and what it writes
+// (`cancellation_unwinds` in the tests): the second must not be cancelled.
+import std/http
+import std/time
+
+fn spin(ms: int) -> int {
+    until := time.uptime() + 1ms * ms
+    var turns := 0
+    while time.uptime() < until {
+        turns += 1
+    }
+    return turns
+}
+
+fn main() ! http.Error {
+    var app := http.App.new()
+    // Past its time when it ends of itself.
+    app.get("/a", req -> http.text("a {spin(400) > 0}"))
+    // Well inside its time.
+    app.get("/b", req -> http.text("b {spin(150) > 0}"))
+    app.serve(workers: 1, timeout: 300ms)?
+}

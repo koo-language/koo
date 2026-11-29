@@ -487,10 +487,14 @@ Two invariants this relies on:
   storage, and it learns that a call that may unwind is an exit. Otherwise a half-built
   value could be left in storage that a pad then drops.
 
-**3. Checks.** Every loop back-edge in a function with the bit set, and the prologue of
-every function that can be reached recursively, loads one process-wide word,
-`koo_pending` (a relaxed atomic load of a global, with no thread-local access), and
-branches.
+**3. Checks.** Loops in a function with the bit set, the prologue of every function
+that can be reached recursively or calls a function value, and the point after every
+intrinsic that waits, load one process-wide word, `koo_pending` (a relaxed atomic load
+of a global, with no thread-local access), and branch. A loop does not check on every
+pass: one that counts is cut into strips of 1024 passes with the check between them, so
+that its inner loop is what it would be without unwinding, and any other loop counts
+down 1024 passes to a check. (A check on every pass cost `matmul` 82%, by keeping its
+inner loop from being vectorized.)
 - **What `koo_pending` counts:** the tasks, in the whole process, that are running and
   have a cancellation not yet delivered. It is zero almost always.
 - **When it is not zero,** the check calls `koo_cancel_point()`. That reads the current
@@ -572,10 +576,17 @@ today.
   `LEAKED`, because nothing was skipped: the pads have run.
 - **The stop function** lets the unwinder run every pad between the raise and the
   innermost guard's frame, then `longjmp`s into that guard.
-  - The guard records its frame's own canonical frame address (`__builtin_dwarf_cfa()` in
-    the wrapper), and the stop function stops on an exact match with it. It is not an
-    address near it: in the spike, the boundary's CFA plus 16 is exactly the CFA of the
-    frame above.
+  - The wrapper is one C function, `koo_guarded` (`koo-rt/src/unwind.c`), which calls the
+    body through a helper that is never inlined. The helper records its own return
+    address, which is where every frame of `koo_guarded` goes on after its body. The
+    stop function stops at the first frame whose instruction pointer is exactly that
+    address. The unwinder goes from the inside out, so the first such frame is the
+    innermost guard's.
+  - Two other ways of knowing the frame were tried in compiler output and fail. The
+    frame's address as `__builtin_dwarf_cfa()` gives it is, on arm64, 16 bytes from the
+    address the unwinder gives the same frame. And the function start the unwinder
+    reports is, on macOS, the start of the first of a run of neighbouring functions with
+    the same unwinding rules, which the linker keeps as one entry.
   - Reaching the end of the stack without a match aborts with a message. That is a fault
     in the runtime, since every task's first Koo frame is a guard.
 - **The guard restores what it recorded** and gives back actors taken since. Then:
@@ -722,9 +733,10 @@ frames.
 - **`--target linux-*`** uses the Rust toolchain's `self-contained` musl directory, which
   holds `libunwind.a` beside the `libc.a` that `build.rs` already takes. It joins
   `PARTS`, `LIBRARIES`, and `parts!`, whose array grows from 7 to 8.
-- **Native `--static` on a musl distribution** links the system's static unwinder. Its
-  absence is reported by name, as the error in `main.rs` names `glibc-static` and
-  `musl-dev` today.
+- **Native `--static` on a musl distribution** links the system's static unwinder. On
+  Alpine 3.22, `clang` and `musl-dev` alone link it, dynamically and `--static`, since
+  clang's own dependencies bring it; on Debian, the same holds in the `koo-dev` image.
+  So no new error is needed, and none is built.
 
 **What the spike shows.** `unwind-spike/` has three frames, each with a cleanup. They are
 compiled to LLVM IR, and their personality is renamed to `koo_personality` from
@@ -750,6 +762,22 @@ Three mutation controls each make it fail:
 `run.sh` gives the commands. What the spike does not show is IR produced by Koo's own
 compiler, and a stack made by `fiber::new_stack` rather than by `pthread_attr_setstack`.
 Phase 0 begins with both.
+
+**What Phase 0's first step showed.** With `KOO_UNWIND=1`, every call between Koo
+functions is an `invoke`, and every loop checks `koo_pending`. A server's handler, on a
+stack from `fiber::new_stack`, was cancelled inside a loop; a recursive one was cancelled
+six frames deep. It answered 503, and the server ended with nothing left allocated
+(`KOO_LEAKS`). This held on macOS arm64, Linux arm64 native and `--static`, and
+`--target linux-arm64` and `--target linux-x86-64`, at `-O0` and `-O3`. A sweep cancels
+one request after another at each check in turn, through `x = f(x)`, loops that push,
+closures, `match`, `?` in the middle of an expression, `else` and recursion, and leaves
+nothing allocated and nothing freed twice under AddressSanitizer. Mutation controls:
+- a personality that installs no pads leaks;
+- passing a moved value from a slot the caller still owns is a use after free;
+- a guard that is not recognized aborts;
+- a handler that never waited ran on the thread's own stack, as the trace says.
+
+The stop is not the exact CFA match the spike used, for the reasons in step 5.
 
 **Fallback.** If a target cannot be made to work, the compiler uses the alternative
 §13.5 permits: a hidden flag that every call to a function that may unwind tests. It
@@ -971,53 +999,99 @@ changes that become true with it. No phase relies on a later one.
 
 ### Phase 0: unwinding, and the request as a task
 
-**Builds:**
-- The *may unwind* bit, the pads, the checks and `koo_pending` (4.3, steps 1–4).
-- `koo_personality`, and `libunwind.a` in the Linux parts (step 10).
-- `uwtable` on every Koo function, and `nounwind` on functions without the bit and on
-  glue (4.8, "What the compiler emits for unwinding").
-- A first `Task` record, in a new `task.rs`, for the request's task only. It holds the
-  cause word, the deadline stack, the held floor and the trace record. The scheduler
-  stays in `http.rs` for now, and each place has one `Task`.
-- Guards with three answers, which restore what they recorded, at the three existing
-  entries. Their bodies are functions of their own (step 5).
-- The local ask's guard, with the deadline swap, the restored-deadline check, held floors
-  and holding off (step 6, S3). Once requests are cancelled, a local method must already
-  be safe from it.
-- The watcher, with its compare-and-swap and the cause word's rules (step 7).
-- `Waited::Cancelled` in every wait, including passing on a pool turn (4.4).
-- Request deadline and disconnect cancel the request (4.7). `ASK_GRACE`, `cut_short` and
-  `MOST_CUT` go, and the `STOPS` queue grows.
+**Builds** (as built; each item says where it differs from Section 4):
+- The *may unwind* bit (`llvm/unwinds.rs`), the pads, the checks and `koo_pending` (4.3,
+  steps 1–4). The bit also counts glue that writes, compares or hashes a value, when a
+  function of the program's own that glue may call may unwind. Checks are cheaper than
+  step 3 says: a loop that counts is cut into strips of 1024 passes with the check
+  between strips, and any other loop counts down 1024 passes to a check. So a computing
+  task is reached within 10 ms of its cause plus at most 1024 passes of its innermost
+  loop.
+- `koo_personality`, the stop function and the guard wrapper, `koo-rt/src/unwind.c`, and
+  `libunwind.a` in the Linux parts (step 10).
+- `uwtable` on every Koo function and on glue, and `nounwind` on functions without the
+  bit. Glue is not `nounwind`: it may call the program.
+- The cancellation word lives in the thread block that each request's place already has,
+  not in a `Task` record: a serial and a cancelled bit, written by compare-and-swap. The
+  deadline stack, the held floor and the trace record come with `task.rs` in Phase 1,
+  where there is more than one task to a place.
+- One guard that a cancellation stops at, `koo_guarded`, around the handler in `h__loop`.
+  It answers three ways, and on a cancellation gives back the pool connections the
+  frames below had taken (`net::abandon`, `pg::abandon`), which no pad can, since they
+  are not values. `a__job` and `a__serve_remote` keep their guards for panics only: no
+  cancellation reaches them, since `koo_cancel_point` answers no where the innermost
+  guard is not one that stops.
+- Holding off (step 6, S3) is `koo_cancel_point` answering no while the thread holds an
+  actor it took inside the guard, and `given_up` answering no there too, so that waits
+  in a local method are not cut. A local method runs with no deadline of its own. When
+  it lets go of the actor (`__actor_put`), the check that follows delivers what was held
+  off. There is no deadline swap to undo until Phase 1 gives tasks deadline stacks.
+- The watcher, with its compare-and-swap on the serial (step 7). The server's thread
+  publishes what it runs, seqlock style, when a handler's guard is entered and on every
+  switch of place.
+- A wait that finds its request given up answers as it timed out (`Waited::TimeUp`),
+  having set the cancellation, and the compiler checks after every intrinsic that waits
+  (`intrinsics::waits`), so the answer is never looked at. That is `Waited::Cancelled`
+  without a new variant. A remote ask that is cancelled answers an empty constant, and
+  closes its connection rather than keeping it.
+- Request deadline and disconnect cancel the request (4.7), and so does the server's
+  loop finding a waiting handler's client gone (`give_up`). The `STOPS` queue holds 4096
+  statements instead of 64. `ASK_GRACE` and `MOST_CUT` are gone, and `cut_short` only
+  asks `given_up`. Every program unwinds; there is no switch.
+- A waiter for a pool connection that leaves because its request was given up wakes
+  the next waiter, so a turn it may have been given is not lost. A function that calls
+  a function value checks as it begins, as a recursive one does, since the value may be
+  a way back into it.
+- **Cost, as measured** (Apple Silicon, best of seven, against the last commit's
+  compiler): nine of the README's eleven benchmarks are within 1.3%, and `errors` is
+  14% faster. `collatz` is 5.6% slower and `sieve` 6.9%: each spends its time in a
+  `while` loop of a few instructions, which cannot be cut into strips, so it pays the
+  countdown on every pass. Those two miss §6's gate of 2%. Requests a second on the
+  `bench/http` server are unchanged within noise.
 
 **Spec:** S3, and S6's first passage (cancelled requests, with panics still jumping).
 
-**Shows:**
-- **First, the spike in compiler output.** A Koo program, run on a stack from
-  `fiber::new_stack`, is cancelled in a loop three calls deep and frees everything
-  (`KOO_LEAKS` zero). This is shown on macOS arm64, on Linux arm64 native and
-  `--static`, and on `--target linux-x86-64` and `--target linux-arm64`.
-- **Guards and the watcher:**
-  - A cancelled handler takes the 503 path, not the 500 one, and leaves `LEAKED` off.
-  - A watcher hit timed against a request that ends at that moment never cancels the
-    next request in that place. Mutation control: a plain store instead of the
-    compare-and-swap.
-- **Deadlines and disconnects:**
-  - A handler in a loop past its deadline answers 503 within 10 ms plus one iteration.
-  - A handler waiting on a slow upstream, on `pg_sleep(10)`, or on a remote ask is cut
-    at its deadline, and `pg_stat_activity` shows the statement gone within 1 s.
-  - A disconnecting client makes the upstream see its connection closed within 100 ms,
-    also for a handler that is computing.
-- **Local methods are never interrupted.** In a server of one process, a handler's
-  deadline passes while a local actor method it asked waits on SQL. The method
-  completes, the actor's state shows it, and then the handler unwinds to 503. Mutation
-  control: no holding off.
-- **Pools:** waiters on a pool of 2 connections, one of which is cancelled just as it is
-  given its turn, are all served, and none times out.
-- **Nothing leaks:** after 10,000 deadline-cut requests, descriptors and pool connections
-  are back where they started, and `KOO_LEAKS` is zero.
+**Shows** (each marked *in the suite*, *by hand*, or *not shown*):
+- **The spike in compiler output.** *In the suite* (`cancellation_unwinds`, on macOS
+  arm64, Linux arm64 and Linux x86-64): a handler cancels itself in a loop three calls
+  deep and six frames down a recursion, on a stack from `fiber::new_stack` and on the
+  thread's, and the server ends with nothing allocated. *By hand*: the same built
+  `--static` on Linux arm64 and x86-64, and with `--target linux-arm64` and
+  `--target linux-x86-64` from macOS.
+- **Every place a cancellation can be delivered.** *In the suite*: a sweep cancels one
+  request after another at each check in turn, through a handler that does a little of
+  everything, under `KOO_LEAKS` and, where the system has it, AddressSanitizer.
+  Mutation controls, run against the suite: a personality that installs no pads leaks;
+  a moved value passed from a slot the caller owns is dropped twice; glue left out of
+  the analysis leaks. The compiler also stops with an internal error if a function the
+  analysis calls unable to unwind makes a call that may.
+- **Guards and the watcher.** *In the suite*: a cancelled handler is answered 503, not
+  500. A watcher made to pause between what it reads and what it writes never cancels
+  the next request in that place; mutation control, a plain store instead of the
+  compare-and-swap, cancels it in 8 of 12 rounds (*by hand*).
+- **Deadlines and disconnects.** *In the suite*: handlers that compute, recurse, sleep
+  and wait on a remote ask are answered 503 at their deadline (within 10 ms plus at
+  most 1024 passes of an inner loop); `pg_sleep(10)` is cut at its deadline and gone
+  from `pg_stat_activity` within a second, where a database is given; a client that
+  leaves frees the worker at once and is logged 499, for a handler computing or
+  waiting. *By hand*: an `http.get` upstream sees its connection closed at the
+  handler's deadline, 0.300 s after it was opened.
+- **Local methods are never interrupted.** *In the suite*: a handler's deadline passes
+  while a local actor method it asked runs; the method completes, the actor's state
+  shows it, and then the handler unwinds to 503. Mutation control, no holding off:
+  the method is interrupted, and the actor is left taken.
+- **Pools.** *By hand*: a waiter whose client leaves while it waits for the only
+  connection of a pool does not hold up the waiter behind it. *Not shown*: a waiter
+  cancelled at the very moment it is given its turn; the turn is now passed on in that
+  case, by reading.
+- **Nothing leaks.** *By hand*: after 10,000 requests, 7,500 of them cut at their
+  deadline, the process has as many descriptors open as before, and `KOO_LEAKS` is
+  zero. *Not shown*: the same with pool connections in play.
 - **The frozen-actor test** answers 503 at the deadline, without the extra second.
-- **Cost:** check overhead on the README's benchmarks is under 2%, and code growth is
-  reported.
+  *In the suite* (`a_handler_has_its_time`).
+- **Cost.** Nine of the README's eleven benchmarks are within 1.3% and one is 14%
+  faster; `collatz` (+5.6%) and `sieve` (+6.9%) miss the 2% gate. The `bench/http`
+  server is unchanged. *Not shown*: `bench/actors`, and code growth.
 
 ### Phase 1: tasks
 
@@ -1043,6 +1117,11 @@ changes that become true with it. No phase relies on a later one.
   nested scheduler, `task::landing()`, result slots and failure order. Its unwind
   attributes are already built in Phase 0.
 - **`with_timeout`, `isolate`, `std/task` with `context()`, and the task bound.**
+- **What Phase 0 left for tasks to bring** (see Phase 0's list): the `Task` record with
+  its deadline stack, held floor and trace record, in place of the cancellation word in
+  the thread block; the deadline swap of a local ask, and held floors inherited by the
+  tasks started inside a held method (4.3 step 6); and stopping guards at `a__job` and
+  `a__serve_remote`, which Phase 0 left with guards for panics only.
 
 **Spec:** S1 except its §13.6 paragraph, S2 and S4. From S6: the side-by-side passage,
 the cycle sentence, the indirect-call sentence, the 0.3 row of §13.7, and the "Settled

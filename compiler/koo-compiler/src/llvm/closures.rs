@@ -164,16 +164,17 @@ impl Gen<'_> {
             }
             let target = self.fn_name(func);
             let (params, args) = (params.join(", "), args.join(", "));
+            let attrs = if self.unwind { " uwtable" } else { "" };
             if sret || matches!(function.ret, Ty::Unit | Ty::Never | Ty::Unknown) {
                 let _ = writeln!(
                     out,
-                    "define internal void @\"thunk.{name}\"({params}) {{\n  call void {target}({args})\n  ret void\n}}"
+                    "define internal void @\"thunk.{name}\"({params}){attrs} {{\n  call void {target}({args})\n  ret void\n}}"
                 );
             } else {
                 let llty = self.llty(&function.ret);
                 let _ = writeln!(
                     out,
-                    "define internal {llty} @\"thunk.{name}\"({params}) {{\n  %r = call {llty} {target}({args})\n  ret {llty} %r\n}}"
+                    "define internal {llty} @\"thunk.{name}\"({params}){attrs} {{\n  %r = call {llty} {target}({args})\n  ret {llty} %r\n}}"
                 );
             }
         }

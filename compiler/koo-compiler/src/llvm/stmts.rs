@@ -5,6 +5,19 @@ use koo_syntax::Span;
 use super::exprs::may_write;
 use super::unique::Uses;
 use super::{Gen, Glue, LoopLabels, ScopeKind, is_aggregate};
+
+/// How many passes of a loop run between two checks for cancellation: 1024, or with
+/// `KOO_UNWIND_EVERY=1`, for the tests of unwinding, every pass.
+fn strip() -> i64 {
+    static STRIP: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *STRIP.get_or_init(|| {
+        if std::env::var_os("KOO_UNWIND_EVERY").is_some_and(|value| value == "1") {
+            1
+        } else {
+            1024
+        }
+    })
+}
 use crate::hir::*;
 
 impl Gen<'_> {
@@ -62,6 +75,14 @@ impl Gen<'_> {
                 let head = self.new_label("while");
                 let body_label = self.new_label("while.body");
                 let end = self.new_label("while.end");
+                let countdown = self.countdown_begin();
+                // The end of a pass, which `continue` comes to as well: the countdown to the
+                // next check for cancellation is there, when the program unwinds.
+                let next = if countdown.is_some() {
+                    self.new_label("while.next")
+                } else {
+                    head.clone()
+                };
                 self.label(&head);
                 let (test, bound) = self.cond(cond);
                 self.cond_br(&test, &body_label, &end);
@@ -73,12 +94,16 @@ impl Gen<'_> {
                 }
                 self.f.loops.push(LoopLabels {
                     break_to: end.clone(),
-                    continue_to: head.clone(),
+                    continue_to: next.clone(),
                     scope: self.f.scopes.len() - 1,
                 });
                 self.block_body(body, None);
                 self.f.loops.pop();
                 self.pop_scope();
+                if countdown.is_some() {
+                    self.label(&next);
+                    self.countdown(countdown.as_deref());
+                }
                 self.br(&head);
                 self.label(&end);
                 self.end_hoist(mark);
@@ -101,6 +126,18 @@ impl Gen<'_> {
                 let body_label = self.new_label("for.body");
                 let step = self.new_label("for.step");
                 let end = self.new_label("for.end");
+                // When the program unwinds, a loop that counts is cut into strips: the
+                // inner loop runs up to `STRIP` passes with nothing in it but its own
+                // test, as it would without unwinding, and the check comes between
+                // strips (see `strip`).
+                let strips = self.unwind && !*inclusive;
+                let countdown = if strips { None } else { self.countdown_begin() };
+                let (strip_head, limit) = if strips {
+                    let (strip_head, limit) = self.strip_begin(&slot, &hi);
+                    (Some(strip_head), Some(limit))
+                } else {
+                    (None, None)
+                };
                 if *inclusive {
                     // `lo..=hi` may end at the largest integer, so the test comes after the
                     // body and before the increment.
@@ -109,8 +146,10 @@ impl Gen<'_> {
                 } else {
                     self.label(&head);
                     let i = self.value(format!("load i64, ptr {slot}"));
-                    let more = self.value(format!("icmp slt i64 {i}, {hi}"));
-                    self.cond_br(&more, &body_label, &end);
+                    let bound = limit.clone().unwrap_or_else(|| hi.clone());
+                    let more = self.value(format!("icmp slt i64 {i}, {bound}"));
+                    let out = if strips { format!("{head}.strip") } else { end.clone() };
+                    self.cond_br(&more, &body_label, &out);
                 }
                 self.label(&body_label);
                 self.push_scope(ScopeKind::Loop);
@@ -123,6 +162,9 @@ impl Gen<'_> {
                 self.f.loops.pop();
                 self.pop_scope();
                 self.label(&step);
+                if !strips {
+                    self.countdown(countdown.as_deref());
+                }
                 let i = self.value(format!("load i64, ptr {slot}"));
                 if *inclusive {
                     let last = self.value(format!("icmp eq i64 {i}, {hi}"));
@@ -136,6 +178,9 @@ impl Gen<'_> {
                     let next = self.value(format!("add nsw i64 {i}, 1"));
                     self.emit(format!("store i64 {next}, ptr {slot}"));
                     self.br(&head);
+                }
+                if let Some(strip_head) = strip_head {
+                    self.strip_end(&format!("{head}.strip"), &strip_head, &slot, &hi, &end);
                 }
                 self.label(&end);
                 self.end_hoist(mark);
@@ -164,10 +209,18 @@ impl Gen<'_> {
                 let body_label = self.new_label("each.body");
                 let step = self.new_label("each.step");
                 let end = self.new_label("each.end");
+                let strips = self.unwind;
+                let (strip_head, limit) = if strips {
+                    let (strip_head, limit) = self.strip_begin(&index, &len);
+                    (Some(strip_head), limit)
+                } else {
+                    (None, len.clone())
+                };
                 self.label(&head);
                 let i = self.value(format!("load i64, ptr {index}"));
-                let more = self.value(format!("icmp slt i64 {i}, {len}"));
-                self.cond_br(&more, &body_label, &end);
+                let more = self.value(format!("icmp slt i64 {i}, {limit}"));
+                let out = if strips { format!("{head}.strip") } else { end.clone() };
+                self.cond_br(&more, &body_label, &out);
                 self.label(&body_label);
                 // The loop variable names the element in place.
                 let llty = self.llty(&element);
@@ -187,11 +240,70 @@ impl Gen<'_> {
                 let next = self.value(format!("add nsw i64 {i}, 1"));
                 self.emit(format!("store i64 {next}, ptr {index}"));
                 self.br(&head);
+                if let Some(strip_head) = strip_head {
+                    self.strip_end(&format!("{head}.strip"), &strip_head, &index, &len, &end);
+                }
                 self.label(&end);
                 self.end_hoist(mark);
             }
         }
         self.pop_scope();
+    }
+
+    /// For a loop that does not count, or counts to an end it includes: a slot that counts
+    /// down the passes until the next check for cancellation, when the program unwinds.
+    fn countdown_begin(&mut self) -> Option<String> {
+        if !self.unwind {
+            return None;
+        }
+        let slot = self.alloca(&crate::hir::Ty::Int, false);
+        self.emit(format!("store i64 {}, ptr {slot}", strip()));
+        Some(slot)
+    }
+
+    /// One pass of such a loop: every `STRIP` passes, it checks.
+    fn countdown(&mut self, slot: Option<&str>) {
+        let Some(slot) = slot else { return };
+        if self.f.terminated {
+            return;
+        }
+        let left = self.value(format!("load i64, ptr {slot}"));
+        let fewer = self.value(format!("sub i64 {left}, 1"));
+        self.emit(format!("store i64 {fewer}, ptr {slot}"));
+        let due = self.value(format!("icmp eq i64 {fewer}, 0"));
+        let check = self.new_label("due");
+        let go = self.new_label("pass");
+        self.terminate(format!("br i1 {due}, label %{check}, label %{go}, !prof !18"));
+        let _ = std::fmt::Write::write_fmt(&mut self.f.body, format_args!("{check}:\n"));
+        self.f.terminated = false;
+        self.emit(format!("store i64 {}, ptr {slot}", strip()));
+        self.cancel_check();
+        self.label(&go);
+    }
+
+    /// Begins a strip of a loop that counts `slot` up to `bound`: where the strip begins,
+    /// and the count it ends at, `STRIP` passes on or at `bound`, whichever comes first.
+    fn strip_begin(&mut self, slot: &str, bound: &str) -> (String, String) {
+        let strip_head = self.new_label("strip");
+        self.label(&strip_head);
+        let i = self.value(format!("load i64, ptr {slot}"));
+        let ahead = self.value(format!("call i64 @llvm.sadd.sat.i64(i64 {i}, i64 {})", strip()));
+        let limit = self.value(format!("call i64 @llvm.smin.i64(i64 {ahead}, i64 {bound})"));
+        (strip_head, limit)
+    }
+
+    /// Ends a strip, at `out`, where its inner loop leaves: the loop is over if the count
+    /// has reached `bound`, and otherwise it checks for cancellation and begins the next.
+    fn strip_end(&mut self, out: &str, strip_head: &str, slot: &str, bound: &str, end: &str) {
+        let _ = std::fmt::Write::write_fmt(&mut self.f.body, format_args!("{out}:\n"));
+        self.f.terminated = false;
+        let i = self.value(format!("load i64, ptr {slot}"));
+        let done = self.value(format!("icmp sge i64 {i}, {bound}"));
+        let next = self.new_label("strip.next");
+        self.cond_br(&done, end, &next);
+        self.label(&next);
+        self.cancel_check();
+        self.br(strip_head);
     }
 
     /// Makes unique, once, every list that the loop about to start changes by index and

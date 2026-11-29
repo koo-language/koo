@@ -1,0 +1,75 @@
+// A handler cancels itself in a loop three calls deep, or six frames down a recursion,
+// and everything the frames held is freed (`cancellation_unwinds` in the tests). Built
+// with KOO_UNWIND_TEST=1, which lets a program call `__cancel_me`.
+import std/http
+import std/time
+
+type Order = { id: int, name: string, tags: [string] }
+
+type Pair = { label: string, total: int }
+
+// Three calls deep: the loop that is cancelled.
+fn inner(order: Order, note: string, cancel: bool) -> int {
+    var words: [string] = []
+    var total := 0
+    var i := 0
+    while i < 2000000000 {
+        words.push("{note} {i}")
+        if i == 1000 and cancel {
+            __cancel_me()
+        }
+        if words.len > 50 {
+            words = []
+        }
+        total += order.tags.len
+        i += 1
+        if not cancel and i == 2000 {
+            break
+        }
+    }
+    return total
+}
+
+// Takes its order: a moved aggregate.
+fn middle(order: take Order, cancel: bool) -> int {
+    label := "middle {order.name}"
+    return inner(order, label, cancel)
+}
+
+fn joined(first: string, second: int) -> string {
+    return "{first} {second}"
+}
+
+// A result built in place, with a call in it, and a temporary held while a later
+// argument unwinds.
+fn outer(name: string, cancel: bool) -> Pair {
+    order := Order { id: 1, name: "o-{name}", tags: ["a", "b", "c"] }
+    text := joined("held {name}", middle(order, cancel))
+    return Pair { label: "pair {text}", total: text.len }
+}
+
+// Recursion, which is not inlined: a frame of its own at each depth, each holding a
+// string and a list when the innermost is cancelled.
+fn deep(n: int, cancel: bool) -> int {
+    held := "depth {n}"
+    var kept := [held, "{n}"]
+    if n == 0 {
+        order := Order { id: n, name: held, tags: kept }
+        return inner(order, held, cancel)
+    }
+    kept.push("more")
+    return deep(n - 1, cancel) + kept.len
+}
+
+fn main() ! http.Error {
+    var app := http.App.new()
+    app.get("/cancel", req -> http.text(outer("x", true).label))
+    app.get("/ok", req -> http.text(outer("y", false).label))
+    app.get("/deep", req -> http.text("{deep(5, true)}"))
+    // Waits, so that the requests that come meanwhile are answered on stacks of their own.
+    app.get("/slow", req -> {
+        time.sleep(1500ms)
+        return http.text("slow")
+    })
+    app.serve(workers: 1, timeout: 30s)?
+}

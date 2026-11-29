@@ -796,6 +796,26 @@ pub const INTRINSICS: &[Intrinsic] = &[
         params: &[],
         ret: I::Unit,
     },
+    // Runs a function value under a guard that a cancellation stops at as well
+    // (`koo-rt/src/unwind.c`): 0 when it returned, 1 when it panicked, 2 when it was
+    // cancelled.
+    Intrinsic {
+        name: "guarded",
+        params: &[I::Cell],
+        ret: I::Int,
+    },
+    // Answers a request whose handler was cancelled.
+    Intrinsic {
+        name: "http_cancelled",
+        params: &[I::Int],
+        ret: I::Unit,
+    },
+    // Cancels what the thread runs at its next check: for the tests of unwinding.
+    Intrinsic {
+        name: "cancel_me",
+        params: &[],
+        ret: I::Unit,
+    },
     Intrinsic {
         name: "actor_recover",
         params: &[],
@@ -1004,6 +1024,31 @@ pub fn find(name: &str) -> Option<&'static Intrinsic> {
 }
 
 /// The LLVM declarations of the intrinsics.
+/// The intrinsics after which a cancellation is delivered: those that may wait, which
+/// a handler whose request is cancelled meanwhile has answer at once (docs/proposals/
+/// concurrency.md, 4.4), and letting go of an actor, which ends the time in which a
+/// cancellation is held off (4.3 step 6). Taking an actor is not one: waiting for an
+/// actor's turn is waiting for what another holds, which is never interrupted.
+pub fn waits(name: &str) -> bool {
+    matches!(
+        name,
+        "sleep"
+            | "actor_put"
+            | "http_fetch"
+            | "net_take"
+            | "net_write"
+            | "net_write_bytes"
+            | "net_read"
+            | "net_read_exact"
+            | "net_read_line"
+            | "actor_ask"
+            | "sql_open"
+            | "sql_run"
+            | "sql_begin"
+            | "sql_end"
+    )
+}
+
 pub fn declarations() -> String {
     let mut out = String::new();
     for intrinsic in INTRINSICS {

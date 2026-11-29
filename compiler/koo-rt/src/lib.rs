@@ -883,6 +883,7 @@ pub unsafe extern "C" fn koo_init(argc: i32, argv: *const *const u8) {
         COUNTING.store(counting, core::sync::atomic::Ordering::Relaxed);
         STARTED.store(koo_now_nanos(), core::sync::atomic::Ordering::Relaxed);
         thread::watch_stack();
+        actor::sweep_init();
     }
 }
 

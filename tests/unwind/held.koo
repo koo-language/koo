@@ -1,0 +1,40 @@
+// A handler's deadline passes while a method of a local actor it asked is running: the
+// method is not interrupted, its change is there, and then the handler is cancelled
+// (`cancellation_unwinds` in the tests).
+import std/http
+import std/time
+
+actor Ledger {
+    var done: int = 0
+    var notes: [string] = []
+    fn work(note: string) -> int {
+        notes.push("began {note}")
+        time.sleep(800ms)
+        var n := 0
+        while n < 1000 {
+            n += 1
+        }
+        notes.push("ended {note}")
+        done += 1
+        return done
+    }
+    fn state() -> string {
+        return "{done} {notes.len}"
+    }
+}
+
+fn main() ! http.Error {
+    ledger := Ledger.start()
+    var app := http.App.new()
+    app.get("/work", req -> {
+        n := ledger.work("w")
+        // Past the deadline by now: the handler unwinds at its next check.
+        var spin := 0
+        while spin < 100000000 {
+            spin += 1
+        }
+        return http.text("{n} {spin}")
+    })
+    app.get("/state", req -> http.text(ledger.state()))
+    app.serve(workers: 1, timeout: 300ms, log: true)?
+}

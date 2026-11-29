@@ -30,7 +30,7 @@
 use super::thread::{Gate, Guard, Held, Lock, Thread, me};
 use super::*;
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicUsize};
 
 unsafe extern "C" {
     fn _longjmp(buffer: *mut u64, value: i32) -> !;
@@ -1476,9 +1476,201 @@ pub unsafe extern "C" fn koo_guard_enter() -> *mut u64 {
         };
         (*guard).mark = (*me).held_len;
         (*guard).below = (*me).guard;
+        (*guard).stops = false;
         (*me).guard = guard;
         (*guard).buffer.as_mut_ptr()
     }
+}
+
+// ---- cancellation, which unwinds (`unwind.c`) ---------------------------------------
+
+/// How many threads have a cancellation set and not yet delivered. Compiled code reads it
+/// at every loop's back edge, and calls `koo_cancel_point` only when it is not zero.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static koo_pending: AtomicI64 = AtomicI64::new(0);
+
+/// A guard that a cancellation stops at, as well as a panic (`koo_guarded`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_guard_enter_stopping() -> *mut u64 {
+    unsafe {
+        let buffer = koo_guard_enter();
+        let me = core::ptr::from_mut(me());
+        (*(*me).guard).stops = true;
+        (*me).cleaning = false;
+        // What runs now has a serial of its own, and no cancellation yet.
+        let mut word = (*me).cancel.load(Acquire);
+        loop {
+            let next = ((word >> 1) + 1) << 1;
+            match (*me).cancel.compare_exchange_weak(word, next, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(now) => word = now,
+            }
+        }
+        if word & 1 != 0 {
+            koo_pending.fetch_sub(1, Relaxed);
+        }
+        crate::http::running(me, (word >> 1) + 1);
+        if SWEEP.load(Relaxed) {
+            SWEEP_ENTRIES.fetch_add(1, Relaxed);
+            SWEEP_CHECKS.store(0, Relaxed);
+        }
+        buffer
+    }
+}
+
+/// What a guard a cancellation stops at does when what it ran returned: a cancellation
+/// that was set and not delivered is for what has ended, and not for what comes next.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_guard_done_stopping() {
+    unsafe {
+        let me = core::ptr::from_mut(me());
+        clear_cancel(me);
+        crate::http::running(core::ptr::null_mut(), 0);
+        koo_guard_done();
+    }
+}
+
+/// Takes back a cancellation of the thread's that is set and not delivered.
+pub(crate) unsafe fn clear_cancel(block: *mut Thread) {
+    unsafe {
+        let word = (*block).cancel.fetch_and(!1, AcqRel);
+        if word & 1 != 0 {
+            koo_pending.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// Cancels what runs on the block under the serial `serial`, unless it has ended or is
+/// cancelled already: from any thread. Returns whether it did.
+pub unsafe fn cancel_block(block: *mut Thread, serial: u64) -> bool {
+    unsafe {
+        let expected = serial << 1;
+        let done = (*block)
+            .cancel
+            .compare_exchange(expected, expected | 1, AcqRel, Acquire)
+            .is_ok();
+        if done {
+            koo_pending.fetch_add(1, Relaxed);
+        }
+        done
+    }
+}
+
+/// For the tests of unwinding, with `KOO_UNWIND_SWEEP` set: the nth guard that a
+/// cancellation stops at is cancelled at its nth check, so that one request after
+/// another is cancelled at each place in turn where it can be.
+static SWEEP: AtomicBool = AtomicBool::new(false);
+static SWEEP_ENTRIES: AtomicI64 = AtomicI64::new(0);
+static SWEEP_CHECKS: AtomicI64 = AtomicI64::new(0);
+
+/// Reads `KOO_UNWIND_SWEEP`, once, at the start.
+pub unsafe fn sweep_init() {
+    unsafe {
+        if !getenv(c"KOO_UNWIND_SWEEP".as_ptr() as *const u8).is_null() {
+            SWEEP.store(true, Relaxed);
+            // Every check then asks.
+            koo_pending.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether the innermost guard is one a cancellation stops at.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_unwind_stops() -> i32 {
+    unsafe {
+        let guard = me().guard;
+        (!guard.is_null() && (*guard).stops) as i32
+    }
+}
+
+/// The unwinding has reached the innermost guard: what was below it is dropped, and the
+/// guard answers that it was cancelled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_unwind_land() -> ! {
+    unsafe {
+        let me = core::ptr::from_mut(me());
+        (*me).cleaning = false;
+        // What ran here has ended: the watcher has nothing more to look at.
+        crate::http::running(core::ptr::null_mut(), 0);
+        clear_cancel(me);
+        // What the pads cannot give back, since it is not a value the program holds: the
+        // connections of pools that the frames below had taken, which are closed, as
+        // after a panic, since what was said on them was cut off in the middle; and what
+        // the thread kept of what it was reading. (No actor was taken below the guard:
+        // a cancellation is held off while one is.)
+        (*me).waiting_for.store(0, Release);
+        (*me).json_wire = false;
+        (*me).json_base = 0;
+        crate::pg::abandon();
+        crate::net::abandon();
+        // For the tests of unwinding: where it was.
+        if !getenv(c"KOO_UNWIND_TRACE".as_ptr() as *const u8).is_null() {
+            let said: &[u8] = if crate::http::on_own_stack() {
+                b"koo: unwound to a guard on a stack of its own\n"
+            } else {
+                b"koo: unwound to a guard on the thread's stack\n"
+            };
+            write(2, said.as_ptr(), said.len());
+        }
+        let guard = (*me).guard;
+        koo_guard_done();
+        _longjmp((*guard).buffer.as_mut_ptr(), 2)
+    }
+}
+
+/// Whether the code that asks is to unwind now.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_cancel_point() -> bool {
+    unsafe {
+        let me = core::ptr::from_mut(me());
+        // Not while unwinding already, nor where there is no guard to stop at, nor while
+        // an actor is held that was taken inside the guard: a method is never interrupted
+        // (docs/proposals/concurrency.md, 4.3 step 6).
+        if (*me).cleaning || (*me).guard.is_null() || !(*(*me).guard).stops || (*me).held_len > (*(*me).guard).mark {
+            return false;
+        }
+        if SWEEP.load(Relaxed) && SWEEP_CHECKS.fetch_add(1, Relaxed) + 1 == SWEEP_ENTRIES.load(Relaxed) {
+            koo_cancel_me();
+        }
+        if (*me).cancel.load(Acquire) & 1 == 0 {
+            return false;
+        }
+        clear_cancel(me);
+        (*me).cleaning = true;
+        true
+    }
+}
+
+/// The exception the code that unwinds raises: the thread's own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_cancel_exception() -> *mut u64 {
+    unsafe {
+        let exception = &mut me().exception.0;
+        *exception = [0; 8];
+        exception[0] = u64::from_be_bytes(*b"KOO\0CNCL");
+        exception.as_mut_ptr()
+    }
+}
+
+/// Cancels what the thread is running, at its next check: only for the tests of the
+/// unwinding itself, until requests are cancelled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koo_cancel_me() {
+    unsafe {
+        let me = core::ptr::from_mut(me());
+        cancel_block(me, (*me).cancel.load(Acquire) >> 1);
+    }
+}
+
+/// An empty string that is never counted nor freed: what a wait that was cancelled
+/// answers, which nothing looks at before the cancellation is delivered.
+#[repr(C)]
+struct Constant([i64; 3]);
+static NOTHING: Constant = Constant([IMMORTAL, 0, 0]);
+
+pub fn nothing() -> *mut Header {
+    core::ptr::addr_of!(NOTHING) as *mut Header
 }
 
 /// Forgets the last mark: what it guarded ended without a panic.
@@ -3235,15 +3427,12 @@ mod remote {
             // over in a moment, and their asker took for gone a process that was only
             // short of files.
             let (mut attempt, mut refusals, mut fresh, mut busy) = (0, 0, false, 0);
-            // (A handler that asks says so: one whose request was given up is let
-            // wait a second for the answer, and is ended only when that is over.)
-            crate::http::asking(true);
             while attempt < 100 && refusals < 100 {
-                // A handler whose request was given up, and whose second for answers
-                // is over, asks nothing more and stops waiting for what it has asked:
-                // the connection it asked on was let go of below, and not kept, so
-                // that the answer, which the actor still gives, is nobody's next answer.
-                crate::http::leave_if_out_of_grace();
+                // A handler that is cancelled asks nothing more, and unwinds as soon as
+                // this answers.
+                if crate::http::cancelled() {
+                    return nothing();
+                }
                 // (After a connection that led nowhere the ones kept are let go of,
                 // once: not again on every try while the process has no room, which
                 // would close what the worker's other handlers have given back since.)
@@ -3293,8 +3482,11 @@ mod remote {
                     free(answer);
                     me().talking = false;
                     give_back(name, fd, false);
-                    crate::http::asking(false);
-                    crate::http::leave_if_given_up();
+                    // One that was cancelled while it waited stopped waiting: the
+                    // connection is let go of, so that the answer is nobody's next.
+                    if crate::http::cancelled() {
+                        return nothing();
+                    }
                     die(&[b"an actor panicked while it answered `", asked, b"`"]);
                 }
                 let answer_text = core::slice::from_raw_parts(answer, size);
@@ -3309,11 +3501,11 @@ mod remote {
                 free(answer);
                 (*me).talking = false;
                 give_back(name, fd, true);
-                crate::http::asking(false);
                 return text;
             }
-            crate::http::asking(false);
-            crate::http::leave_if_given_up();
+            if crate::http::cancelled() {
+                return nothing();
+            }
             die(&[
                 b"`",
                 asked,

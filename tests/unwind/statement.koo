@@ -1,0 +1,25 @@
+// A handler that waits on the database past its time is cancelled, and its statement is
+// stopped on the server (`cancellation_unwinds` in the tests).
+import std/http
+import std/os
+import std/sql/postgres
+
+fn main() ! http.Error {
+    url := os.env("DATABASE_URL") else ""
+    db := postgres.connect(url) else {
+        print("no database")
+        return
+    }
+    var app := http.App.new()
+    app.get("/sleep", req -> {
+        held := "held {req.path}"
+        rows := db.query("select pg_sleep(10) as slept")?
+        return http.text("{held} {rows.len}")
+    })
+    // How many of those statements the database is still running.
+    app.get("/running", req -> {
+        rows := db.query("select count(*) as n from pg_stat_activity where query like 'select pg_sleep(10)%' and state = 'active'")?
+        return http.text("{rows[0].int("n")?}")
+    })
+    app.serve(workers: 1, timeout: 500ms)?
+}

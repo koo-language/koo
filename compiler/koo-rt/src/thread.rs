@@ -218,7 +218,13 @@ pub struct Guard {
     pub buffer: [u64; 64],
     pub mark: usize,
     pub below: *mut Guard,
+    /// Whether a cancellation stops here too (`unwind.c`), and not only a panic.
+    pub stops: bool,
 }
+
+/// The exception a cancellation raises, which the unwinder carries (`unwind.c`).
+#[repr(C, align(16))]
+pub struct Exception(pub [u64; 8]);
 
 #[repr(C)]
 pub struct Thread {
@@ -280,6 +286,15 @@ pub struct Thread {
     pub asked: *mut u8,
     pub asked_len: usize,
     pub asked_method: usize,
+    /// The cancellation word: the serial of what runs under the innermost guard that a
+    /// cancellation stops at, times two, and one more when it is cancelled and that is
+    /// not yet delivered. Set by the thread itself or by the watcher (`http.rs`), with a
+    /// compare-and-swap that expects the serial, so that a cancellation meant for what has
+    /// ended never touches what came after it.
+    pub cancel: core::sync::atomic::AtomicU64,
+    /// Whether the thread is unwinding, between the raise and its guard.
+    pub cleaning: bool,
+    pub exception: Exception,
 }
 
 static KEY: AtomicUsize = AtomicUsize::new(0);

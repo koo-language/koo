@@ -1,0 +1,40 @@
+// Requests past their time are cancelled: one that computes for ever, one that recurses
+// with no loop, one that sleeps; and one whose client leaves (`cancellation_unwinds`).
+import std/http
+import std/time
+import std/os
+
+fn spin(seed: string) -> int {
+    var words: [string] = []
+    var n := 0
+    while true {
+        words.push("{seed} {n}")
+        if words.len > 100 {
+            words = []
+        }
+        n += 1
+    }
+    return n
+}
+
+// Recursion with no loop: twice as long for each step of n.
+fn burn(n: int, note: string) -> int {
+    if n == 0 {
+        return note.len
+    }
+    return burn(n - 1, note) + burn(n - 1, "{note}")
+}
+
+fn main() ! http.Error {
+    var app := http.App.new()
+    app.get("/spin", req -> http.text("{spin("s")}"))
+    app.get("/sleepy", req -> {
+        held := "held {req.path}"
+        time.sleep(5s)
+        return http.text(held)
+    })
+    app.get("/burn", req -> http.text("{burn(60, "b")}"))
+    app.get("/ok", req -> http.text("ok"))
+    ms := int.parse(os.env("TIMEOUT_MS") else "300") else 300
+    app.serve(workers: 1, timeout: 1ms * ms, log: true)?
+}

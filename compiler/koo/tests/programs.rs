@@ -3123,9 +3123,11 @@ fn a_pool_is_shared_by_handlers_and_actors() {
 }
 
 /// A handler is given so long for a request, thirty seconds unless `serve` is told
-/// otherwise: here half a second. One that waits longer is let wait for nothing more
-/// and its client is answered 503, the log saying which request; one that computes is
-/// not interrupted; an actor's method is never cut short; and the connection goes on.
+/// otherwise: here half a second. Then its request is cancelled, and the handler unwinds
+/// (Section 15.1), whether it waits or computes, and its client is answered 503, the log
+/// saying which request. An actor's method is never cut short: an asker whose method
+/// runs on its own thread stops waiting when the method returns, and one that asks
+/// another process stops waiting at once (Section 7.7). The connection goes on.
 #[test]
 fn a_handler_has_its_time() {
     use std::io::{Read, Write};
@@ -3187,27 +3189,36 @@ fn a_handler_has_its_time() {
                 "with {workers} workers, {path} took {took} ms"
             );
         }
-        // A handler that computes for longer than that is not interrupted.
-        let (answer, _) = timed(port, "/spin/800");
-        assert!(answer.ends_with("\r\n\r\nspun\n"), "with {workers} workers: {answer}");
-        // And one that computes for longer and then fails has failed with what it
-        // failed with, to its client and in the log: it was never cut short.
-        let (answer, _) = timed(port, "/spent/800");
-        assert!(answer.starts_with("HTTP/1.1 500 "), "with {workers} workers: {answer}");
+        // A handler that computes for longer than that is cancelled too, at its next
+        // check, and so is one that would have failed after it: it never gets there.
+        for path in ["/spin/2000", "/spent/2000"] {
+            let (answer, took) = timed(port, path);
+            assert!(
+                answer.starts_with("HTTP/1.1 503 ") && answer.ends_with("\r\n\r\nService Unavailable\n"),
+                "with {workers} workers, {path}: {answer}"
+            );
+            assert!(
+                (400..1000).contains(&took),
+                "with {workers} workers, {path} took {took} ms"
+            );
+        }
         // An actor's method runs to its end whatever becomes of who asked. In one
-        // process it runs in the handler, which is then not cut short either; from
-        // another process the asker stops waiting a second after its time is over:
-        // that second is what a handler is given for an answer that is on its way.
-        let (answer, took) = timed(port, "/nap/3000");
+        // process it runs in the handler, which stops waiting when the method returns
+        // and is then cancelled; from another process the asker stops waiting at its
+        // time, and the method goes on without it.
+        let (answer, took) = timed(port, "/nap/1500");
+        assert!(answer.starts_with("HTTP/1.1 503 "), "with {workers} workers: {answer}");
         if workers == 1 {
-            assert!(answer.ends_with("\r\n\r\n1\n"), "{answer}");
-        } else {
-            assert!(answer.starts_with("HTTP/1.1 503 "), "with {workers} workers: {answer}");
             assert!(
                 (1400..2400).contains(&took),
                 "with {workers} workers, an ask took {took} ms"
             );
-            std::thread::sleep(std::time::Duration::from_millis(1800));
+        } else {
+            assert!(
+                (400..1000).contains(&took),
+                "with {workers} workers, an ask took {took} ms"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1500));
         }
         let (answer, _) = timed(port, "/naps");
         assert!(answer.ends_with("\r\n\r\n1\n"), "with {workers} workers: {answer}");
@@ -3235,17 +3246,17 @@ fn a_handler_has_its_time() {
         );
         stop(server, port);
         let written = std::fs::read_to_string(&log).unwrap();
-        let expected = if workers == 1 { 3 } else { 4 };
+        // `/wait/3000` twice, `/poll`, `/spin`, `/spent` and `/nap`.
         assert_eq!(
             written
                 .matches("the handler was given 500 ms and had not answered")
                 .count(),
-            expected,
+            6,
             "with {workers} workers the server wrote:\n{written}"
         );
         assert!(written.contains("GET /poll: the handler was given 500 ms"), "{written}");
         assert!(
-            written.contains("GET /spent/800: Spent"),
+            !written.contains("Spent"),
             "with {workers} workers the server wrote:\n{written}"
         );
     }
@@ -3254,6 +3265,232 @@ fn a_handler_has_its_time() {
     let (server, port) = start(2, "0", &log);
     let (answer, _) = timed(port, "/wait/900");
     assert!(answer.ends_with("\r\n\r\nwaited\n"), "{answer}");
+    stop(server, port);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a request unwinds its handler (docs/proposals/concurrency.md, 4.3): what
+/// the frames held is dropped, on the stack a handler has of its own as on the thread's,
+/// at every place where a cancellation can be delivered; a request past its time is
+/// cancelled whether it waits, computes or recurses, and so is one whose client leaves;
+/// and a method of a local actor is never interrupted. Every server here counts its
+/// allocations (`KOO_LEAKS`), and must end with none left.
+#[test]
+fn cancellation_unwinds() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("koo-unwind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Nothing when built for the sanitizer where there is none.
+    let build_as = |name: &str, env: &[(&str, &str)], sanitized: bool| -> Option<std::path::PathBuf> {
+        let executable = dir.join(if sanitized {
+            format!("{name}-asan")
+        } else {
+            name.to_string()
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_koo"));
+        command.arg("build").arg("--release");
+        if sanitized {
+            command.arg("--sanitize=address").env_remove("KOO_TARGET");
+        }
+        let built = command
+            .arg(root.join(format!("tests/unwind/{name}.koo")))
+            .arg("-o")
+            .arg(&executable)
+            .envs(env.iter().copied())
+            .output()
+            .expect("koo runs");
+        let said = String::from_utf8_lossy(&built.stderr);
+        if sanitized && !built.status.success() && (said.contains("asan") || said.contains("sanitizer")) {
+            eprintln!("no AddressSanitizer here: what unwinding drops twice was not looked for");
+            return None;
+        }
+        assert!(built.status.success(), "{said}");
+        Some(executable)
+    };
+    let build = |name: &str, env: &[(&str, &str)]| build_as(name, env, false).unwrap();
+    let start = |executable: &Path, env: &[(&str, &str)], log: &Path| {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = Command::new(executable)
+            .env("PORT", port.to_string())
+            .env("KOO_LEAKS", "1")
+            .envs(env.iter().copied())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .expect("the server starts");
+        let server = Server(child);
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        (server, port)
+    };
+    let status = |answer: &str| answer.split(' ').nth(1).unwrap_or("").to_string();
+    let timed = |port: u16, path: &str| {
+        let started = std::time::Instant::now();
+        let answer = get(port, path);
+        (answer, started.elapsed().as_millis())
+    };
+
+    // A handler cancels itself three calls deep, and six frames down a recursion: on
+    // the thread's own stack, and, while another request waits, on a stack of its own.
+    // (The trace says which: without the request that waits, the thread's.)
+    let cancel = build("cancel", &[("KOO_UNWIND_TEST", "1")]);
+    for park in [false, true] {
+        let log = dir.join(format!("cancel-{park}.txt"));
+        let (server, port) = start(&cancel, &[("KOO_UNWIND_TRACE", "1")], &log);
+        let parked = park.then(|| std::thread::spawn(move || get(port, "/slow")));
+        if park {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        for path in ["/cancel", "/cancel", "/deep"] {
+            assert_eq!(status(&get(port, path)), "503", "{path}, parked {park}");
+        }
+        assert!(get(port, "/ok").ends_with("\r\n\r\npair held y 6000"));
+        if let Some(parked) = parked {
+            assert!(parked.join().unwrap().ends_with("\r\n\r\nslow"));
+        }
+        stop(server, port);
+        let written = std::fs::read_to_string(&log).unwrap();
+        let wanted = if park {
+            "on a stack of its own"
+        } else {
+            "on the thread's stack"
+        };
+        assert_eq!(written.matches(wanted).count(), 3, "parked {park}:\n{written}");
+    }
+
+    // One request after another is cancelled at each place in turn where it can be,
+    // through a handler that does a little of everything, until one is not.
+    let sweep = build("sweep", &[("KOO_UNWIND_EVERY", "1")]);
+    let log = dir.join("sweep.txt");
+    let (server, port) = start(&sweep, &[("KOO_UNWIND_SWEEP", "1")], &log);
+    let mut cancelled = 0;
+    loop {
+        let answer = get(port, "/sweep");
+        match status(&answer).as_str() {
+            "503" => cancelled += 1,
+            "200" => break,
+            _ => panic!("after {cancelled} cancelled: {answer}"),
+        }
+        assert!(cancelled < 1000, "the sweep does not end");
+    }
+    assert!(cancelled >= 40, "only {cancelled} places to cancel at");
+    stop(server, port);
+
+    // Past its time, a request is cancelled however its handler spends it, and its
+    // client is answered 503; the server goes on.
+    let cut = build("cut", &[]);
+    let log = dir.join("cut.txt");
+    let (server, port) = start(&cut, &[("TIMEOUT_MS", "300")], &log);
+    for path in ["/spin", "/burn", "/sleepy", "/spin"] {
+        let (answer, took) = timed(port, path);
+        assert_eq!(status(&answer), "503", "{path}: {answer}");
+        assert!((250..900).contains(&took), "{path} took {took} ms");
+    }
+    assert!(get(port, "/ok").ends_with("\r\n\r\nok"));
+    stop(server, port);
+    // A client that leaves cancels its request, whether the handler computes or
+    // waits: the one worker is free for the next request at once, and the log says 499.
+    let log = dir.join("left.txt");
+    let (server, port) = start(&cut, &[("TIMEOUT_MS", "30000")], &log);
+    for path in ["/spin", "/sleepy"] {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(stream);
+        let (answer, took) = timed(port, "/ok");
+        assert!(
+            answer.ends_with("\r\n\r\nok") && took < 1000,
+            "after {path}: {answer} in {took} ms"
+        );
+    }
+    stop(server, port);
+    let written = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        written.contains("GET /spin 499") && written.contains("GET /sleepy 499"),
+        "{written}"
+    );
+
+    // The watcher reads what the server runs and then cancels it: a handler that ended
+    // meanwhile, and the next request in its place, are told apart by their serials, and
+    // the next request is not cancelled. (The watcher pauses between the two, for this.)
+    let race = build("race", &[]);
+    let log = dir.join("race.txt");
+    let (server, port) = start(&race, &[("KOO_WATCHER_STALL_MS", "100")], &log);
+    for round in 0..8 {
+        let first = std::thread::spawn(move || get(port, "/a"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second = get(port, "/b");
+        first.join().unwrap();
+        assert_eq!(status(&second), "200", "round {round}: {second}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    stop(server, port);
+
+    // A handler that waits on the database past its time is cancelled, its statement is
+    // stopped on the database a moment later, and the pool goes on. (With a database
+    // to test against, at `KOO_TEST_POSTGRES`.)
+    if let Some(url) = test_database() {
+        let statement = build("statement", &[]);
+        let log = dir.join("statement.txt");
+        let (server, port) = start(&statement, &[("DATABASE_URL", url.as_str())], &log);
+        for round in 0..5 {
+            let (answer, took) = timed(port, "/sleep");
+            assert_eq!(status(&answer), "503", "round {round}: {answer}");
+            assert!((400..1000).contains(&took), "round {round} took {took} ms");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let running = get(port, "/running");
+        assert!(running.ends_with("\r\n\r\n0"), "{running}");
+        stop(server, port);
+    } else {
+        eprintln!("KOO_TEST_POSTGRES is not set: the cancelling of a statement is not tested");
+    }
+
+    // The same two under AddressSanitizer, which sees what counting allocations cannot:
+    // a value dropped twice. (Its own count of leaks is off: the counts above are Koo's.)
+    let asan = [("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0:exitcode=86")];
+    if let Some(cancel) = build_as("cancel", &[("KOO_UNWIND_TEST", "1")], true) {
+        let log = dir.join("cancel-asan.txt");
+        let (server, port) = start(&cancel, &asan, &log);
+        for path in ["/cancel", "/deep"] {
+            assert_eq!(status(&get(port, path)), "503", "{path}, with the sanitizer");
+        }
+        stop(server, port);
+        let sweep = build_as("sweep", &[("KOO_UNWIND_EVERY", "1")], true).unwrap();
+        let log = dir.join("sweep-asan.txt");
+        let mut env = asan.to_vec();
+        env.push(("KOO_UNWIND_SWEEP", "1"));
+        let (server, port) = start(&sweep, &env, &log);
+        let mut cancelled = 0;
+        while status(&get(port, "/sweep")) == "503" {
+            cancelled += 1;
+            assert!(cancelled < 1000, "the sweep does not end");
+        }
+        assert!(
+            cancelled >= 40,
+            "only {cancelled} places to cancel at, with the sanitizer"
+        );
+        stop(server, port);
+    }
+
+    // A local actor's method that is running when the deadline passes runs to its end;
+    // the handler is cancelled when it returns.
+    let held = build("held", &[]);
+    let log = dir.join("held.txt");
+    let (server, port) = start(&held, &[], &log);
+    let (answer, took) = timed(port, "/work");
+    assert_eq!(status(&answer), "503", "{answer}");
+    assert!((700..1500).contains(&took), "/work took {took} ms");
+    assert!(get(port, "/state").ends_with("\r\n\r\n1 2"));
     stop(server, port);
     let _ = std::fs::remove_dir_all(&dir);
 }
