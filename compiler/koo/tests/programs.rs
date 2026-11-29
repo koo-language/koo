@@ -2596,32 +2596,24 @@ fn a_client_that_leaves_gives_back_its_connection() {
             written.is_empty(),
             "with {workers} workers the server wrote:\n{written}"
         );
-        // What a handler is told whose client has left: a statement it was in the
-        // middle of fails as one whose connection was lost, one it begins afterwards
-        // as one whose time ran out, and so does a request to another server.
+        // A handler whose client has left is cancelled where it waits (Section 15.1):
+        // it is told nothing, since it goes no further, neither of the statement it was
+        // in the middle of, nor of a request to another server.
         leave(port, &["/told/4".to_string(), "/via".to_string()], 300);
         std::thread::sleep(std::time::Duration::from_millis(400));
         stop(server, port);
         let written = std::fs::read_to_string(&log).unwrap();
-        for said in [
-            "in the middle of a statement: Connection",
-            "a statement begun afterwards: Timeout",
-            "in the middle of a request: Timeout",
-        ] {
-            assert_eq!(
-                written.matches(said).count(),
-                1,
-                "with {workers} workers the server wrote:\n{written}"
-            );
-        }
+        assert!(
+            !written.contains("in the middle of") && !written.contains("a statement begun afterwards"),
+            "with {workers} workers the server wrote:\n{written}"
+        );
 
         // Handlers that take longer than the second they are given, of clients that wait.
         let log = dir.join(format!("log-timed-{workers}.txt"));
         let (server, port) = start(workers, "1000", &log);
         let count = || body(get(port, "/count"));
         // In the middle of a statement, of a transaction, and of a request to another
-        // server: each client is answered 503 in about a second, whatever answer the
-        // handler had of its own.
+        // server: each handler is cancelled at its second, and its client answered 503.
         let asked: Vec<_> = ["/slow/4", "/told/4", "/via", "/kept/9/4"]
             .iter()
             .map(|path| {
@@ -2650,22 +2642,19 @@ fn a_client_that_leaves_gives_back_its_connection() {
         std::thread::sleep(std::time::Duration::from_millis(3500));
         assert_eq!(count(), format!("{kept}"), "with {workers} workers");
         stop(server, port);
+        // Each was cancelled where it waited, and said nothing of its own: the log has
+        // the four requests that ran out of time, and no more.
         let written = std::fs::read_to_string(&log).unwrap();
-        for (said, times) in [
-            ("the handler was given 1000 ms and had not answered", 4),
-            ("in the middle of a statement: Connection", 1),
-            ("a statement begun afterwards: Timeout", 1),
-            ("in the middle of a request: Timeout", 1),
-        ] {
-            assert_eq!(
-                written.matches(said).count(),
-                times,
-                "with {workers} workers the server wrote:\n{written}"
-            );
-        }
+        assert_eq!(
+            written
+                .matches("the handler was given 1000 ms and had not answered")
+                .count(),
+            4,
+            "with {workers} workers the server wrote:\n{written}"
+        );
         assert_eq!(
             written.lines().count(),
-            7,
+            4,
             "with {workers} workers the server wrote:\n{written}"
         );
     }

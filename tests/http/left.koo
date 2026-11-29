@@ -19,8 +19,9 @@ fn main() ! sql.Error | http.Error {
         db.exec("select pg_sleep({seconds})")?
         return http.text("slept\n")
     })
-    // The same, by a handler that says what it was told when the statement failed, and
-    // what when it began another after that, and has an answer of its own for both.
+    // The same, by a handler that would say what it was told if the statement failed,
+    // and what when it began another after that. Its client leaving cancels it where it
+    // waits, so it says nothing (`a_client_that_leaves_gives_back_its_connection`).
     app.get("/told/:seconds", req -> {
         seconds := float.parse(req.param("seconds")) else 1.0
         match db.exec("select pg_sleep({seconds})") {
